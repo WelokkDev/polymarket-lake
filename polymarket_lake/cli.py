@@ -1,0 +1,225 @@
+"""pmlake: save Polymarket data as Parquet.
+
+    pull      catalog snapshot, then every price window not held yet; builds and cleans
+    build     move finished landing files into bronze, and bring the manifest up to date
+    verify    re-read every bronze file and compare it with its recorded hashes and the manifest
+    status    what is held, what is waiting, and when the next day of prices expires
+    clean     delete landing files whose bronze copy was verified keep_days ago
+    select    which version of a re-pulled window readers use
+
+Settings: polymarket-lake.toml (start from polymarket-lake.example.toml)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from dataclasses import asdict, dataclass
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+from polymarket_lake import config
+from polymarket_lake.config import Config
+from polymarket_lake.pull import Puller, PullRefused
+from polymarket_lake.source.client import Client
+from polymarket_lake.status import status
+from polymarket_lake.store import clean, held, manifest, parts
+from polymarket_lake.store.build import Built, build_all
+from polymarket_lake.store.lock import LockHeld, lock
+from polymarket_lake.times import to_ms
+
+OK, PROBLEM, REFUSED = 0, 1, 2
+
+
+@dataclass
+class Report:
+    payload: dict[str, Any]
+    lines: list[str]
+    ok: bool = True
+
+
+def _size(n: float) -> str:
+    for unit in ("B", "KB", "MB"):
+        if n < 1024:
+            return f"{n:,.0f} {unit}" if unit == "B" else f"{n:,.1f} {unit}"
+        n /= 1024
+    return f"{n:,.2f} GB"
+
+
+def _say(text: str) -> None:
+    print(f"{datetime.now(UTC):%H:%M:%S}Z {text}", file=sys.stderr, flush=True)
+
+
+def _built(root: Path, built: list[Built]) -> Report:
+    out = Report({"built": []}, [])
+    for b in built:
+        name = b.landing.relative_to(root).as_posix()
+        out.payload["built"].append(
+            {
+                "landing": name, "stored": b.stored, "already_held": b.already_held, "different": b.different,
+                "not_ok": b.not_ok, "incomplete": b.incomplete, "damage": b.damage, "error": b.error,
+                "bronze_bytes": b.bytes,
+            }
+        )
+        out.lines.append(f"{name}: {b.stored} stored, {b.already_held} already held, {_size(b.bytes)} bronze")
+        if b.error:
+            out.lines.append(f"  NOT BUILT: {b.error}")
+        if b.damage:
+            out.lines.append(f"  damaged ({b.damage}); kept, read up to the damage")
+        for label, ids in (("never finished", b.incomplete), ("failed a check", b.not_ok)):
+            if ids:
+                out.lines.append(f"  {len(ids)} {label}, e.g. {ids[0]}")
+        for uid in b.different:
+            out.lines.append(f"  {uid} differs from the version held; stored, readers keep the first (see select)")
+        if b.error or b.damage or b.not_ok or b.incomplete:
+            out.ok = False
+    return out
+
+
+def _cleaned(cfg: Config, *, dry_run: bool = False) -> Report:
+    verdicts = clean.clean(cfg.root, cfg.keep_days, to_ms(time.time()), dry_run=dry_run)
+    gone = [v for v in verdicts if v.delete]
+    verb = "would delete" if dry_run else "deleted"
+    lines = [f"landing: {verb} {len(gone)} file(s), {_size(sum(v.size for v in gone))}; kept {len(verdicts) - len(gone)}"]
+    if dry_run:
+        for v in verdicts:
+            lines.append(f"  {'delete' if v.delete else 'keep  '} {v.path.relative_to(cfg.root).as_posix()}: {v.why}")
+    landing = [
+        {"path": v.path.relative_to(cfg.root).as_posix(), "delete": v.delete, "why": v.why, "bytes": v.size}
+        for v in verdicts
+    ]
+    return Report({"dry_run": dry_run, "landing": landing}, lines)
+
+
+def _cmd_pull(cfg: Config, args: argparse.Namespace) -> Report:
+    client = Client()
+    try:
+        with lock(cfg.root):
+            r = Puller(cfg, client, log=_say).run(fresh_catalog=args.fresh_catalog, repull_day=args.repull_day)
+            tidy = _cleaned(cfg)
+    finally:
+        client.close()
+    out = _built(cfg.root, r.built)
+    s = client.stats
+    out.payload |= {
+        "seconds": round(r.seconds, 1), "requests": s.requests, "retries": s.retries, "wire_bytes": s.wire_bytes,
+        "landing_bytes": r.landing_bytes, "markets": r.markets, "skipped_markets": r.skipped_markets,
+        "wanted": r.wanted, "failed": r.failed, "expired": r.expired, "stopped": r.stopped,
+        "cleaned": tidy.payload["landing"],
+    }
+    out.lines.append(
+        f"{r.markets} markets watched; {s.requests:,} requests ({s.retries} retried), {_size(s.wire_bytes)} received, "
+        f"{_size(sum(r.landing_bytes.values()))} landing, {_size(sum(b.bytes for b in r.built))} bronze, {r.seconds:,.0f} s"
+    )
+    out.lines.extend(tidy.lines)
+    if r.failed:
+        out.lines.append(f"{len(r.failed)} window(s) failed and will be asked for again, e.g. {r.failed[0]}")
+    if r.expired:
+        out.lines.append(
+            f"{len(r.expired)} window(s) not taken: the pull ran long and Polymarket no longer promised them, "
+            f"e.g. {r.expired[0]}; the next pull takes those days from a coarser resolution"
+        )
+    if r.stopped:
+        out.lines.append(f"STOPPED EARLY: {r.stopped}")
+    if r.failed or r.expired or r.stopped:
+        out.ok = False
+    return out
+
+
+def _cmd_build(cfg: Config, args: argparse.Namespace) -> Report:
+    with lock(cfg.root):
+        built = build_all(cfg.root)
+        manifest.sync(cfg.root)
+        tidy = _cleaned(cfg)
+    out = _built(cfg.root, built)
+    return Report(out.payload | tidy.payload, [*(out.lines or ["nothing to build"]), *tidy.lines], out.ok)
+
+
+def _cmd_verify(cfg: Config, args: argparse.Namespace) -> Report:
+    n, issues = parts.verify(cfg.root)
+    issues.extend(manifest.issues(cfg.root))
+    found = f"{len(issues)} problem(s)" if issues else "all match"
+    lines = [f"verified {n} part(s): {found}", *(f"  {i}" for i in issues)]
+    return Report({"parts": n, "issues": issues}, lines, not issues)
+
+
+def _cmd_status(cfg: Config, args: argparse.Namespace) -> Report:
+    s = status(cfg.root)
+    lines = [f"lake: {s.root}"]
+    for t in s.streams:
+        span = f"{t.first} to {t.last}" if t.first else "nothing held"
+        market = f", {t.markets:,} markets" if t.markets else ""
+        lines.append(f"  {t.stream:10} {t.units:>7,} windows{market}, {span}, {_size(t.bytes)}")
+        if t.not_ok:
+            lines.append(f"             {t.not_ok} with no version that passed its checks")
+        if t.different:
+            lines.append(f"             {t.different} with more than one version (see select)")
+    lines.append(f"  landing    {s.landing_files:>7,} files, {_size(s.landing_bytes)}, {s.waiting} not in bronze yet")
+    if s.pull_before is not None:
+        lines.append(
+            f"1-minute prices are held through {s.last_minute_day}; run pull before "
+            f"{s.pull_before.astimezone():%Y-%m-%d %H:%M %Z} or the next day is lost"
+        )
+    payload = {
+        "root": str(s.root),
+        "streams": [asdict(t) for t in s.streams],
+        "landing": {"files": s.landing_files, "bytes": s.landing_bytes, "waiting": s.waiting},
+        "last_minute_day": s.last_minute_day.isoformat() if s.last_minute_day else None,
+        "pull_before": s.pull_before.isoformat() if s.pull_before else None,
+    }
+    return Report(payload, lines)
+
+
+def _cmd_clean(cfg: Config, args: argparse.Namespace) -> Report:
+    with lock(cfg.root):
+        return _cleaned(cfg, dry_run=args.dry_run)
+
+
+def _cmd_select(cfg: Config, args: argparse.Namespace) -> Report:
+    with lock(cfg.root):
+        use = held.select(cfg.root, args.unit, args.start.isoformat(), args.part)
+        manifest.sync(cfg.root)
+    return Report({"unit": use.unit.id, "part": use.part}, [f"readers now use part {use.part} of {use.unit.id}"])
+
+
+_COMMANDS = {
+    "pull": _cmd_pull, "build": _cmd_build, "verify": _cmd_verify, "status": _cmd_status, "clean": _cmd_clean,
+    "select": _cmd_select,
+}
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="pmlake", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    cmd = {name: sub.add_parser(name) for name in _COMMANDS}
+    for c in cmd.values():
+        c.add_argument("--config", type=Path, default=None, help="settings file")
+        c.add_argument("--json", action="store_true", help="print JSON")
+    day: dict[str, Any] = {"type": date.fromisoformat, "metavar": "YYYY-MM-DD"}
+    cmd["pull"].add_argument("--fresh-catalog", action="store_true", help="take another snapshot even if today's is held")
+    cmd["pull"].add_argument("--repull-day", **day, default=None, help="ask again for a UTC day already held")
+    cmd["clean"].add_argument("--dry-run", action="store_true", help="say what would be deleted, and why")
+    cmd["select"].add_argument("unit")
+    cmd["select"].add_argument("--start", **day, required=True)
+    cmd["select"].add_argument("--part", type=int, required=True)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        report = _COMMANDS[args.cmd](config.load(args.config), args)
+    except (config.ConfigError, PullRefused, LockHeld, parts.BronzeError) as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return REFUSED
+    except KeyboardInterrupt:
+        print("stopped; run pull again to continue", file=sys.stderr)
+        return PROBLEM
+    print(json.dumps(report.payload, indent=2) if args.json else "\n".join(report.lines))
+    return OK if report.ok else PROBLEM
+
+
+if __name__ == "__main__":
+    sys.exit(main())

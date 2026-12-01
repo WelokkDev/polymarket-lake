@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+import math
+import os
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+from polymarket_lake.values import is_list, is_number, is_object, is_whole
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_NAME = "polymarket-lake.toml"
+ENV_PATH = "POLYMARKET_LAKE_PATH"
+DEFAULT_KEEP_DAYS = 7
+DEFAULT_MIN_VOLUME = 1000.0
+_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class Watch:
+    name: str
+    tags: tuple[str, ...]
+    prices: bool
+    min_volume_24h: float
+
+
+@dataclass(frozen=True, slots=True)
+class Config:
+    root: Path
+    keep_days: int | None  # None: forever
+    watches: tuple[Watch, ...]
+    source: Path | None
+
+    @property
+    def tags(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(t for w in self.watches for t in w.tags))
+
+
+def config_path() -> Path:
+    # an installed copy has no checkout: its parent folder is site-packages
+    in_checkout = (REPO_ROOT / "pyproject.toml").is_file()
+    return REPO_ROOT / CONFIG_NAME if in_checkout else Path.home() / ".polymarket-lake" / CONFIG_NAME
+
+
+def load(path: Path | None = None) -> Config:
+    source = path if path is not None else config_path()
+    values: dict[str, object] = {}
+    found = source.is_file()
+    if found:
+        try:
+            values = tomllib.loads(source.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as e:
+            raise ConfigError(f"{source} is not valid TOML: {e}") from e
+    elif path is not None:
+        raise ConfigError(f"{source} does not exist")
+    _known(values, {"data_path", "landing", "watch"}, str(source))
+    return Config(
+        root=_root(values.get("data_path"), source),
+        keep_days=_keep_days(values.get("landing"), source),
+        watches=_watches(values.get("watch"), source),
+        source=source if found else None,
+    )
+
+
+def _known(table: dict[str, object], allowed: set[str], where: str) -> None:
+    unknown = sorted(table.keys() - allowed)
+    if unknown:
+        raise ConfigError(f"{where}: unknown setting {', '.join(unknown)} (known: {', '.join(sorted(allowed))})")
+
+
+def _table(value: object, where: str) -> dict[str, object]:
+    if not is_object(value):
+        raise ConfigError(f"{where} must be a table")
+    return value
+
+
+def _root(value: object, source: Path) -> Path:
+    env = os.environ.get(ENV_PATH)
+    if env:
+        return Path(env).expanduser().resolve()
+    if value is None:
+        return Path.home() / ".polymarket-lake"
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{source}: data_path must be a non-empty string")
+    return (source.parent / Path(value).expanduser()).resolve()
+
+
+def _keep_days(value: object, source: Path) -> int | None:
+    if value is None:
+        return DEFAULT_KEEP_DAYS
+    table = _table(value, f"{source}: [landing]")
+    _known(table, {"keep_days"}, f"{source}: [landing]")
+    days = table.get("keep_days", DEFAULT_KEEP_DAYS)
+    if days == "forever":
+        return None
+    if not is_whole(days) or days < 0:
+        raise ConfigError(f'{source}: keep_days must be a whole number of days, 0 or more, or "forever"; got {days!r}')
+    return days
+
+
+def _watches(value: object, source: Path) -> tuple[Watch, ...]:
+    if value is None:
+        return ()
+    out: list[Watch] = []
+    for name, raw in _table(value, f"{source}: [watch]").items():
+        where = f"{source}: [watch.{name}]"
+        table = _table(raw, where)
+        for later in ("fills", "live"):
+            if later in table:
+                raise ConfigError(f"{where}: {later} is not built yet")
+        _known(table, {"tags", "prices", "min_volume_24h"}, where)
+        tags = table.get("tags")
+        if not is_list(tags) or not tags:
+            raise ConfigError(f"{where}: tags must be a non-empty list of tag slugs")
+        slugs: list[str] = []
+        for t in tags:
+            if not isinstance(t, str) or not _SLUG.match(t):
+                raise ConfigError(f"{where}: {t!r} is not a tag slug")
+            slugs.append(t)
+        prices = table.get("prices", True)
+        if not isinstance(prices, bool):
+            raise ConfigError(f"{where}: prices must be true or false")
+        volume = table.get("min_volume_24h", DEFAULT_MIN_VOLUME)
+        if not is_number(volume) or not math.isfinite(volume) or volume < 0:
+            raise ConfigError(f"{where}: min_volume_24h must be a number, 0 or more")
+        out.append(Watch(name, tuple(slugs), prices, float(volume)))
+    return tuple(out)

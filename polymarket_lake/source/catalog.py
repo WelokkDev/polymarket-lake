@@ -1,0 +1,81 @@
+"""Markets, read from Gamma's event listings."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from typing import cast
+
+from polymarket_lake.values import is_list, is_number
+
+# Gamma writes dates as 2026-10-28T20:01:40.279893Z, "2026-10-28 20:01:40+00" and more
+_STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})")
+
+
+@dataclass(frozen=True, slots=True)
+class Market:
+    condition: str
+    token: str  # the first outcome's token (YES)
+    question: str
+    closed: bool
+    created: date | None
+    closed_on: date | None
+    volume_24h: float
+    volume_1w: float
+
+
+@dataclass
+class Snapshot:
+    markets: dict[str, Market]
+    skipped: int  # no pair of tokens yet
+
+
+def parse_day(value: object) -> date | None:
+    m = _STAMP.match(value) if isinstance(value, str) else None
+    return date.fromisoformat(m.group(1)) if m else None
+
+
+def parse_time(value: object) -> datetime | None:
+    m = _STAMP.match(value) if isinstance(value, str) else None
+    return datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}").replace(tzinfo=UTC) if m else None
+
+
+def parse(payloads: Iterable[str]) -> Snapshot:
+    out = Snapshot({}, 0)
+    for payload in payloads:
+        page = cast(dict[str, list[dict[str, object]]], json.loads(payload))
+        for event in page["events"]:
+            for raw in cast(list[dict[str, object]], event.get("markets") or []):
+                m = _market(raw)
+                if m is None:
+                    out.skipped += 1
+                else:
+                    out.markets[m.condition] = m
+    return out
+
+
+def _market(raw: dict[str, object]) -> Market | None:
+    condition, ids = raw.get("conditionId"), raw.get("clobTokenIds")
+    if not isinstance(condition, str) or not isinstance(ids, str):
+        return None
+    try:
+        tokens: object = json.loads(ids)
+    except ValueError:
+        return None
+    if not is_list(tokens) or len(tokens) != 2:
+        return None
+    return Market(
+        condition, str(tokens[0]), str(raw.get("question") or ""), raw.get("closed") is True,
+        parse_day(raw.get("createdAt")), parse_day(raw.get("closedTime")),
+        _number(raw.get("volume24hr")), _number(raw.get("volume1wk")),
+    )
+
+
+def _number(value: object) -> float:
+    try:
+        return float(value) if isinstance(value, str) or is_number(value) else 0.0
+    except ValueError:
+        return 0.0
