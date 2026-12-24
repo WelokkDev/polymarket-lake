@@ -1,157 +1,156 @@
 # What is on disk
 
-Everything `pmlake` writes, for anyone reading the lake without this package. The layout
-can still change while the project is a work in progress; each file names its format.
+For reading the lake without this package. The layout can still change while the project is a
+work in progress. All times are UTC.
 
 ```
 <data_path>/
-  landing/<stream>/<UTC day of the pull>/<HHMMSS>-<pid>.jsonl.gz
-  bronze/<stream>/start=<UTC day>/part=<N>/data.parquet
-                                           part.json
-                                           checks.json
-  bronze/<stream>/start=<UTC day>/selection.json      only after `pmlake select`
-  manifest/<stream>.parquet
-  ledger/<stream>/<UTC day>/<HHMMSS>-<pid>.json
-  .staging/bronze/                                    folders still being written
+  silver/<table>/day=<day>/data.parquet                typed rows: start here
+                           coverage.parquet            which markets the day covers
+                           day.json                    what the day was made from
+  bronze/<stream>/start=<day>/part=<N>/data.parquet    responses as received
+                                       part.json       hashes, and where the part came from
+                                       checks.json     problems found
+  bronze/<stream>/start=<day>/selection.json           only after `pmlake select`
+  manifest/<stream>.parquet                            which bronze version counts
+  landing/                                             raw logs of each pull, deleted after `keep_days`
+  ledger/                                              which logs were built into bronze
+  .staging/                                            folders still being written
 ```
 
-A part is made in `.staging/` and moved into `bronze/` only once it is complete, so a glob over
-`bronze/` finds whole folders only.
+A folder appears in `bronze/` or `silver/` only once it is complete. Every Parquet file names its
+format in its footer, under `lake.format`.
 
-Streams: `catalog`, `prices_1m`, `prices_5m`, `prices_30m`. All times are UTC.
+## silver
 
-## Reading it
-
-A folder can hold the same window more than once (see [Versions](#versions)), so a plain
-glob over `bronze` double-counts. Join against the manifest instead:
+Tables: `prices_1m`, `prices_5m`, `prices_30m` and `markets`.
 
 ```sql
-SELECT d.*
-FROM read_parquet('<data_path>/bronze/prices_1m/start=*/part=*/data.parquet', hive_partitioning = true) d
-JOIN read_parquet('<data_path>/manifest/prices_1m.parquet') m USING (unit, part)
-WHERE m.selected;
+SELECT token, ts, price
+FROM read_parquet('<data_path>/silver/prices_1m/day=*/data.parquet', hive_partitioning = true)
+WHERE day = DATE '2026-11-29';
 ```
 
-One price per row:
+Read `day=*/data.parquet`, never `day=*/*.parquet`: `coverage.parquet` is in the same folder.
+
+**A price is the chance of the market's first outcome.** That is usually Yes, but it can be a team,
+Over, or even Nothing, so look up its name:
 
 ```sql
-SELECT token, p.timestamp AS ts, p.price::DECIMAL(12, 10) AS price
-FROM (
-  SELECT m.token,
-         unnest(from_json(d.payload->'data',
-           '[{"timestamp":"BIGINT","price":"VARCHAR","resolution_seconds":"INTEGER"}]')) AS p
-  FROM read_parquet('<data_path>/bronze/prices_1m/start=*/part=*/data.parquet', hive_partitioning = true) d
-  JOIN read_parquet('<data_path>/manifest/prices_1m.parquet') m USING (unit, part)
-  WHERE m.selected
-)
-WHERE p.resolution_seconds > 0;
+SELECT p.token, m.question, m.outcome, p.ts, p.price
+FROM read_parquet('<data_path>/silver/prices_1m/day=*/data.parquet', hive_partitioning = true) p
+LEFT JOIN (
+  SELECT token, arg_max(question, recv_ms) AS question, arg_max(outcomes[1], recv_ms) AS outcome
+  FROM read_parquet('<data_path>/silver/markets/day=*/data.parquet')
+  GROUP BY token
+) m USING (token)
+WHERE p.day = DATE '2026-11-29';
 ```
 
-The price is read as text and then cast, so it is exactly the number Polymarket sent.
+Keep the `GROUP BY`: `markets` has a row for every listing a market appears in, so a plain join
+repeats prices.
 
-**Keep that last line.** A point with `resolution_seconds` 0 is the latest tick, and once
-a market has settled it is the outcome (0 or 1). Polymarket adds it to the end of every
-window, including windows from days before the market closed. Bronze keeps it because
-bronze keeps everything; a study that reads it sees the future.
+A day is built once it has ended, and again when its bronze or its SQL changes. If a rebuild fails,
+the old day stays and `pmlake verify` names it. A value that cannot be read exactly fails its day,
+and gaps are never filled.
 
-## Units and windows
+### prices_1m, prices_5m, prices_30m
 
-A unit is the smallest thing pulled and stored: one market's prices over one window, or
-one catalog listing. It can span several response pages.
-
-| Stream | Unit id | Window |
-|---|---|---|
-| `prices_1m` | `prices_1m/<token>/<start_s>-<end_s>` | one UTC day |
-| `prices_5m`, `prices_30m` | same shape | 1 to 14 UTC days |
-| `catalog` | `catalog/<open or closed>/<tag>/<YYYYMMDDTHHMMSSZ>` | one listing of one tag |
-
-`start=` is the UTC day a price window begins, or the day a listing was taken. A 5- or
-30-minute window covering several days sits under its first day only, so a day's prices
-can be in a folder up to 13 days earlier. Use `start_s` and `end_s`, not the folder, to
-find what covers a day.
-
-Each day of a market is taken once, from the finest resolution Polymarket still promised
-when it was asked. A window answered after that promise ran out is never stored as held.
-
-## bronze
-
-A part is a folder. `data.parquet` and `part.json` are never rewritten.
-
-`data.parquet` has one row per response page:
+One row per price point, ordered by `token`, `ts`.
 
 | Column | Type | |
 |---|---|---|
-| `unit` | VARCHAR | unit id |
+| `token` | VARCHAR | the first outcome's token |
+| `condition` | VARCHAR | its market |
+| `ts` | BIGINT | start of the bucket, in seconds |
+| `price` | DECIMAL(12, 10) | exactly as sent |
+| `bucket_s` | INTEGER | 60, 300 or 1800 |
+| `available_ms` | BIGINT | end of the bucket: when the price was known |
+| `availability` | VARCHAR | `reconstructed`: `available_ms` is worked out, not observed |
+| `recv_ms` | BIGINT | when it was pulled |
+| `unit` | VARCHAR | the bronze unit it came from |
+
+### markets
+
+One row per market per listing page, as Gamma (Polymarket's catalog API) described it at the time.
+
+| Column | Type | |
+|---|---|---|
+| `listing` | VARCHAR | the bronze unit it came from |
+| `kind`, `tag` | VARCHAR | `open` or `closed`, and the tag listed |
+| `page` | INTEGER | |
+| `recv_ms`, `available_ms` | BIGINT | when the page arrived |
+| `availability` | VARCHAR | `received` |
+| `event_id`, `event_slug`, `event_title`, `series_slug` | VARCHAR | |
+| `event_tags` | VARCHAR[] | tag slugs |
+| `market_id` | VARCHAR | Gamma's id: the key here |
+| `condition`, `question_id` | VARCHAR | NULL until the market is deployed |
+| `slug`, `question`, `group_item_title`, `description`, `resolution_source` | VARCHAR | |
+| `outcomes`, `tokens` | VARCHAR[] | in the same order |
+| `token` | VARCHAR | the first outcome's: the one whose prices are pulled |
+| `active`, `closed`, `archived`, `accepting_orders`, `restricted`, `neg_risk` | BOOLEAN | |
+| `neg_risk_market_id` | VARCHAR | |
+| `created_at`, `start_date`, `end_date`, `closed_time`, `uma_end_date`, `updated_at` | TIMESTAMPTZ | |
+| `volume`, `volume_24h`, `volume_1w`, `volume_1mo`, `volume_1yr`, `liquidity` | DOUBLE | |
+| `best_bid`, `best_ask`, `last_trade_price`, `spread`, `tick_size` | DECIMAL(12, 10) | |
+| `outcome_prices` | DECIMAL(12, 10)[] | |
+| `min_size` | DECIMAL(18, 6) | |
+| `seconds_delay` | INTEGER | |
+| `uma_resolution_status`, `market_version`, `fee_type` | VARCHAR | |
+
+### coverage.parquet
+
+One row per market: `market` (a `token` for prices, a `market_id` for markets), `rows`, `first_s`,
+`last_s` and `sha256`, a fingerprint of its rows.
+
+It tells an empty day from a missing one. A token with 0 rows was pulled, and Polymarket had no
+prices for it that day. A token that is not listed was not pulled.
+
+## bronze
+
+Streams: `catalog`, `prices_1m`, `prices_5m`, `prices_30m`. `data.parquet` has one row per response
+page:
+
+| Column | Type | |
+|---|---|---|
+| `unit` | VARCHAR | what was asked for: one market's prices over one window, or one catalog listing |
 | `page` | INTEGER | 0, 1, ... within the unit |
 | `recv_ms` | BIGINT | when the answer arrived |
-| `url` | VARCHAR | |
-| `query` | VARCHAR | JSON list of `[name, value]` pairs, as sent |
+| `url`, `query` | VARCHAR | the request |
 | `token`, `condition` | VARCHAR | the market; NULL for the catalog |
 | `start_s`, `end_s` | BIGINT | the window; NULL for the catalog |
 | `payload` | VARCHAR | the response body, exactly as received |
 
-Its footer carries `lake.format` (`polymarket-lake.bronze.v1`), `lake.stream`,
-`lake.start` and `lake.part`, so a file copied out of the lake still says what it is.
+Three things to know before reading it:
 
-`part.json` describes the part: its row count, the SHA-256 of `data.parquet`, the landing
-file it came from, and for each unit its page count and SHA-256. A unit's SHA-256 is the
-SHA-256 of its pages' payload hashes joined in page order.
+- **A plain glob counts some windows twice.** Asking again and getting a different answer adds a
+  part beside the first. Join the manifest to get the version that counts:
 
-`checks.json` holds, per unit, the problems found and a few counts (`points`, `first_s`,
-`last_s`, `tail` for prices; `events`, `markets` for the catalog). It is recomputed when
-the checks change, and says which version of them wrote it. A unit that fails is kept
-exactly as it came and never counts as held.
+  ```sql
+  SELECT d.*
+  FROM read_parquet('<data_path>/bronze/prices_1m/start=*/part=*/data.parquet', hive_partitioning = true) d
+  JOIN read_parquet('<data_path>/manifest/prices_1m.parquet') m USING (unit, part)
+  WHERE m.selected;
+  ```
 
-## Versions
-
-Nothing in bronze is overwritten. Asking again for a window already held does nothing if
-the answer is the same. A different answer is stored as a further part beside the first.
-
-The version that counts is **the lowest-numbered part that passed its checks**, unless
-`selection.json` in that `start=` folder names another (`{"<unit id>": <part>}`, written
-by `pmlake select`). A unit with no version that passed is not held.
+- **Drop price points with `resolution_seconds` 0, or you see the future.** Once a market settles,
+  Polymarket adds its outcome (0 or 1) to the end of every window, even windows from days before it
+  closed. Silver leaves these out.
+- **A day's 5- and 30-minute prices can be in an earlier folder.** A window covers up to 14 days and
+  sits under its first. Use `start_s` and `end_s`, not the folder.
 
 ## manifest
 
-`manifest/<stream>.parquet` has one row per version of every unit in bronze, with the
-rule above already applied:
+One row per version of every unit in bronze. The version that counts is the lowest-numbered part
+that passed its checks, unless `pmlake select` chose another.
 
 | Column | Type | |
 |---|---|---|
-| `stream` | VARCHAR | |
-| `start` | DATE | the bronze folder |
-| `part` | BIGINT | |
-| `unit` | VARCHAR | |
+| `unit`, `part` | VARCHAR, BIGINT | |
 | `selected` | BOOLEAN | the version that counts; at most one per unit |
-| `ok` | BOOLEAN | passed its checks |
-| `problems` | VARCHAR[] | why not |
-| `facts` | VARCHAR | JSON, the counts from `checks.json` |
+| `ok`, `problems` | BOOLEAN, VARCHAR[] | whether it passed its checks, and why not |
 | `token`, `condition` | VARCHAR | |
 | `start_s`, `end_s` | BIGINT | |
-| `sha256` | VARCHAR | the unit's |
-| `pages` | INTEGER | |
 | `recv_ms` | BIGINT | when its last page arrived |
-| `checks_version` | INTEGER | |
-| `selection_sha256` | VARCHAR | of the folder's `selection.json`, if it has one |
 
-Its footer carries `lake.format` (`polymarket-lake.manifest.v1`) and `lake.stream`.
-
-The manifest holds nothing the sidecars do not, so it is safe to delete: `pmlake build`
-writes it again. `pull`, `build` and `select` keep it current, and `pmlake verify` works it
-out again from every sidecar and compares. A folder whose sidecars cannot be read when its
-rows are worked out is left out; `verify` reports the folder.
-
-## landing and ledger
-
-A landing file is the raw log of one pull of one stream, as gzip JSON lines:
-
-```
-{"k":"start"}  {"k":"unit"}  {"k":"resp", "p": <body as received>}
-{"k":"done"}   {"k":"fail"}  {"k":"end"}
-```
-
-A unit counts only once its `done` line is there. Landing is temporary: a file is deleted
-`keep_days` after its bronze copy was verified. Read bronze, not landing.
-
-A ledger file records that a landing file was built into bronze, when, into which parts,
-and whether it was damaged. It is what `clean` consults before deleting anything.
+The other columns are for `pmlake` itself.

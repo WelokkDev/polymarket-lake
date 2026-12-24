@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
 from polymarket_lake import plan
+from polymarket_lake.silver import verify
+from polymarket_lake.silver.verify import TableStatus
 from polymarket_lake.store import layout, manifest
-from polymarket_lake.times import ONE_DAY, midnight, utc
+from polymarket_lake.times import ONE_DAY, Clock, midnight, utc
 from polymarket_lake.units import STREAMS, TIERS
 
 
@@ -28,6 +31,7 @@ class StreamStatus:
 class Status:
     root: Path
     streams: list[StreamStatus]
+    silver: list[TableStatus]
     landing_files: int
     landing_bytes: int
     waiting: int
@@ -35,14 +39,15 @@ class Status:
     pull_before: datetime | None
 
 
-def status(root: Path) -> Status:
+def status(root: Path, *, clock: Clock = time.time) -> Status:
     files = layout.landing_files(root)
     minute = TIERS[0]
     days = layout.starts(root, minute.stream)
     last = date.fromisoformat(days[-1]) if days else None
     before = utc(plan.promised_until(minute, midnight(last + ONE_DAY)) - plan.MARGIN_S) if last else None
     return Status(
-        root, [_stream(root, s) for s in STREAMS], len(files), sum(p.stat().st_size for p in files),
+        root, [_stream(root, s) for s in STREAMS], verify.status(root, clock=clock), len(files),
+        sum(p.stat().st_size for p in files),
         len(layout.unbuilt(root)), last, before,
     )
 

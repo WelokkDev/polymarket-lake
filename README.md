@@ -12,14 +12,10 @@ you collect.
 
 ## Status
 
-| | |
-|---|---|
-| Daily catalog (events, markets, rules, volume) | Built |
-| 1-minute prices, plus 5- and 30-minute prices for older days | Built |
-| Raw files checked into Parquet | Built |
-| Typed tables, DuckDB queries, search | Not built yet |
-| Trades | Not built yet |
-| Live order book recorder | Not built yet |
+**Built:** the daily catalog (events, markets, rules, volume), 1-minute prices, 5- and 30-minute
+prices for older days, and typed tables of all of them.
+
+**Not yet:** query and search commands, trades, the live order book.
 
 ## Quick start
 
@@ -33,24 +29,21 @@ uv run pmlake status
 ```
 
 Polymarket keeps 1-minute prices for about a week, so run `pull` at least every
-5 days. It asks only for what isn't held yet, so a missed night costs nothing.
+5 days. It asks only for what is missing.
 
 ## How data is stored
 
-- **landing**: every response as received, in gzip JSON lines.
-- **bronze**: the same text in Parquet. Nothing is edited or overwritten. Each file
-  is read back and compared before it counts.
-- **manifest**: one small Parquet file per stream that lists what bronze holds and which
-  copy of each window counts. It is worked out from bronze and safe to delete.
+- **landing**: every response as received. Deleted `keep_days` (default 7) after its bronze copy
+  is verified.
+- **bronze**: the same text in Parquet, never edited or overwritten.
+- **manifest**: which copy of each window in bronze counts.
+- **silver**: typed prices and markets, one folder per UTC day. Every price, and the main market
+  fields, are checked against bronze by separate code before a day is stored.
 
-To read the lake from DuckDB without this package, join bronze against the manifest;
-[FORMAT.md](FORMAT.md) has the query and every file's layout.
+The manifest and silver are worked out from bronze: `pmlake build` makes them again.
 
-A landing file is deleted `keep_days` (default 7) after its bronze copy was verified,
-and only if the two still match. Damaged or unfinished files are never deleted.
-
-A market's day counts as held only if Polymarket still promised that resolution when
-it was asked, the answer was complete, and it passed its checks.
+To read the lake from DuckDB, start with silver. [FORMAT.md](FORMAT.md) has the queries, the
+columns, and what to watch out for.
 
 ## Development
 
@@ -60,10 +53,13 @@ uv run pyright
 uv run pytest
 ```
 
+Don't run `ruff format`: it would rewrite most files. Follow the style of the file you are editing.
+
 | | |
 |---|---|
 | `source/` | Polymarket: the HTTP client, the requests, reading its answers. Never touches the lake. |
 | `store/` | The lake on disk, as in [FORMAT.md](FORMAT.md). Never makes a request. |
+| `silver/` | The typed tables: their SQL, building them, checking them. |
 | `plan.py`, `pull.py`, `status.py` | What to ask for, asking for it, what is held. |
 | `cli.py`, `config.py` | `pmlake` and its settings. |
 | `units.py`, `times.py`, `values.py` | Shared by all of them. |

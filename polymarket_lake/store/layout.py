@@ -10,6 +10,9 @@ DATA = "data.parquet"
 PART = "part.json"
 CHECKS = "checks.json"
 SELECTION = "selection.json"
+# the files of a silver day, beside its data.parquet
+COVERAGE = "coverage.parquet"
+DAY = "day.json"
 _PART_DIR = re.compile(r"^part=([1-9][0-9]*)$")
 
 
@@ -74,3 +77,24 @@ def unfinished_parts(root: Path) -> list[Path]:
 
 def manifest_path(root: Path, stream: str) -> Path:
     return root / "manifest" / f"{stream}.parquet"
+
+
+def silver_dir(root: Path) -> Path:
+    return root / "silver"
+
+
+def silver_table_dir(root: Path, table: str) -> Path:
+    return silver_dir(root) / table
+
+
+def silver_day_dir(root: Path, table: str, day: str) -> Path:
+    return silver_table_dir(root, table) / f"day={day}"
+
+
+def silver_days(root: Path, table: str) -> list[str]:
+    return sorted(p.name.removeprefix("day=") for p in silver_table_dir(root, table).glob("day=*") if p.is_dir())
+
+
+def silver_leftovers(root: Path) -> list[Path]:
+    """Folders a silver build left behind when it was stopped part way."""
+    return sorted(staging_dir(root, "silver").glob("*"))

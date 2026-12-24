@@ -28,7 +28,8 @@ class Clock:
 
 def market(n: int, **over: object) -> dict[str, object]:
     return {
-        "conditionId": f"0xc{n}", "clobTokenIds": json.dumps([f"{n}01", f"{n}02"]), "question": f"Will {n} happen?",
+        "id": str(1000 + n), "conditionId": f"0xc{n}", "clobTokenIds": json.dumps([f"{n}01", f"{n}02"]), "question": f"Will {n} happen?",
+        "outcomes": '["Yes", "No"]',
         "closed": False, "createdAt": "2029-01-01T00:00:00Z", "volume24hr": 5000.0, "volume1wk": 9000.0,
     } | over
 
@@ -49,6 +50,7 @@ class FakePolymarket:
     asked: list[httpx.URL] = field(default_factory=lambda: list[httpx.URL]())
     die_after: int | None = None
     settled: dict[str, float] = field(default_factory=lambda: dict[str, float]())
+    born: dict[str, int] = field(default_factory=lambda: dict[str, int]())  # token -> its first trade
 
     def client(self) -> Client:
         http = httpx.Client(transport=httpx.MockTransport(self.handle))
@@ -77,7 +79,8 @@ class FakePolymarket:
     def _prices(self, q: httpx.QueryParams) -> httpx.Response:
         start, end, bucket = int(q["start"]), int(q["end"]), int(q["bucket_seconds"])
         keep = {60: 7, 300: 60, 1800: 90}[bucket] * DAY_S
-        times = [t for t in range(start, end, bucket) if t >= self.clock.now - keep]
+        first = max(self.clock.now - keep, self.born.get(q["token_id"], 0))
+        times = [t for t in range(start, end, bucket) if t >= first]
         outcome = self.settled.get(q["token_id"])
         at = int(q.get("cursor", "0"))
         points = [{"timestamp": t, "price": self.price, "resolution_seconds": bucket} for t in times]

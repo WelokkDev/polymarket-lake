@@ -1,0 +1,103 @@
+"""The transforms are the SQL files in sql/, run in order by `prepare`; `read` then hands them
+bronze and `run` makes one day of it at a time. Price windows cover several days, so theirs are
+parsed once by `hold` and kept until `release`. A table's version is the SHA-256 of its definition
+in tables.py and of the files it runs, so changing either rebuilds every day of the table."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Sequence
+from datetime import date
+from importlib import resources
+from pathlib import Path
+from typing import NamedTuple
+
+import duckdb
+
+from polymarket_lake.silver.inputs import Input
+from polymarket_lake.silver.tables import Table
+from polymarket_lake.store import layout, parquet, parts
+from polymarket_lake.times import DAY_S, midnight
+
+RUNNER = 1  # bump when what `run` hands the SQL changes
+SHARED = ("macros.sql",)
+_BRONZE = ", ".join(f"d.{name}" for name, _ in parts.COLUMNS)
+
+
+class Page(NamedTuple):
+    """One row of bronze, as far as silver reads it."""
+
+    unit: str
+    page: int
+    token: str | None
+    payload: str
+
+
+def files(table: Table) -> tuple[str, ...]:
+    return (*SHARED, table.sql)
+
+
+def text(name: str) -> str:
+    return resources.files("polymarket_lake.silver").joinpath("sql", name).read_text(encoding="utf-8")
+
+
+def version(table: Table) -> str:
+    digest = hashlib.sha256(f"runner {RUNNER}\n{table!r}\n".encode())
+    for name in files(table):
+        body = text(name).encode()
+        digest.update(f"{name} {len(body)}\n".encode() + body)
+    return digest.hexdigest()
+
+
+def prepare(con: duckdb.DuckDBPyConnection, table: Table) -> None:
+    """Run the table's files, in order, on a connection that then builds any number of its days."""
+    con.execute("SET TimeZone = 'UTC'")
+    con.execute("CREATE OR REPLACE TEMP TABLE job (day DATE, start_s BIGINT, end_s BIGINT)")
+    con.execute("CREATE OR REPLACE TEMP TABLE job_units (unit VARCHAR)")
+    con.execute(f"CREATE OR REPLACE TEMP TABLE pages ({parquet.declare(parts.COLUMNS)})")
+    for name in files(table):
+        con.execute(text(name))
+
+
+def read(con: duckdb.DuckDBPyConnection, root: Path, table: Table, inputs: Sequence[Input]) -> list[Page]:
+    """On a prepared connection: make `pages` the bronze rows of these inputs, and return them
+    in order of unit and page."""
+    found = [(layout.part_dir(root, table.stream, i.start, i.part) / layout.DATA).as_posix() for i in inputs]
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE wanted AS SELECT unnest(?::VARCHAR[]) AS file, unnest(?::VARCHAR[]) AS unit",
+        [found, [i.unit for i in inputs]],
+    )
+    con.execute("DELETE FROM pages")
+    con.execute(
+        f"INSERT INTO pages SELECT {_BRONZE} "
+        "FROM read_parquet(?, hive_partitioning = false, filename = true) d "
+        "SEMI JOIN wanted w ON d.filename = w.file AND d.unit = w.unit",
+        [sorted(set(found))],
+    )
+    rows = con.execute("SELECT unit, page, token, payload FROM pages ORDER BY unit, page").fetchall()
+    return [Page(*row) for row in rows]
+
+
+def hold(con: duckdb.DuckDBPyConnection) -> None:
+    """Price tables only: parse the windows in `pages` and add their points to `points`."""
+    con.execute("INSERT INTO points SELECT * FROM parsed")
+
+
+def release(con: duckdb.DuckDBPyConnection, units: Sequence[str]) -> None:
+    """Price tables only: drop these windows from `points`. A copy without them, because rows
+    DuckDB deletes can go on taking up memory."""
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE points AS SELECT * FROM points WHERE unit NOT IN (SELECT unnest(?::VARCHAR[]))",
+        [units],
+    )
+
+
+def run(con: duckdb.DuckDBPyConnection, table: Table, day: str, inputs: Sequence[Input]) -> None:
+    """Leave the day's rows in table `out`, in file order, made from `pages` or, for prices, from
+    the windows in `points` that are among these inputs."""
+    start_s = midnight(date.fromisoformat(day))
+    con.execute("DELETE FROM job")
+    con.execute("INSERT INTO job VALUES (?::DATE, ?, ?)", [day, start_s, start_s + DAY_S])
+    con.execute("DELETE FROM job_units")
+    con.execute("INSERT INTO job_units SELECT unnest(?::VARCHAR[])", [[i.unit for i in inputs]])
+    con.execute(f"CREATE OR REPLACE TEMP TABLE out AS SELECT * FROM silver ORDER BY {', '.join(table.order)}")

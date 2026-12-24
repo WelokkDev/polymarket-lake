@@ -1,18 +1,11 @@
-"""The manifest: one Parquet file per stream, <root>/manifest/<stream>.parquet, with a row for
-every version of every window in bronze and `selected` on the one readers use.
+"""The manifest: one Parquet file per stream, with a row for every version of every unit in bronze
+and `selected` on the one readers use. FORMAT.md has the query.
 
-    SELECT d.*
-    FROM read_parquet('<root>/bronze/prices_1m/*/*/data.parquet', hive_partitioning = true) d
-    JOIN read_parquet('<root>/manifest/prices_1m.parquet') m USING (unit, part)
-    WHERE m.selected
+It is worked out from the sidecars (part.json, checks.json, selection.json). What to pull and what
+to delete are decided from those, never from here.
 
-It is worked out from the sidecars (part.json, checks.json, selection.json) and says nothing they
-do not, so deleting it is always safe: the next build writes it again. What to pull and what to
-delete are still decided from the sidecars; the manifest is for readers and for `status`.
-
-A start folder's rows are kept for as long as the folder holds the same parts, they were judged
-by this version of the checks, and its selection.json is the one they were worked out from. Any
-other folder is read again from its sidecars. `verify` reads every folder again and compares."""
+A start folder's rows are kept while its parts, its selection.json and the version of the checks
+stay the same. Otherwise the folder is read again."""
 
 from __future__ import annotations
 
@@ -109,7 +102,6 @@ def load(con: duckdb.DuckDBPyConnection, root: Path, stream: str, *, fresh: bool
 
 
 def summary(root: Path, stream: str) -> Summary:
-    """Counted from the file where it is current and from the sidecars where it is not."""
     with duckdb.connect() as con:
         load(con, root, stream)
         units, not_ok, different = parquet.one_row(
