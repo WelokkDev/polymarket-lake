@@ -28,6 +28,18 @@ class World:
         client = self.poly.client()
         return Puller(self.cfg, client, clock=self.clock).run(repull_day=repull_day, fresh_catalog=fresh_catalog)
 
+    def repull(self) -> PullResult:
+        """Ask again for yesterday's 1-minute prices, a minute later, and get another answer."""
+        self.poly.price = 0.75
+        self.clock.now += 60
+        return self.pull(repull_day=date.fromisoformat(YESTERDAY))
+
+    def select_second_answer(self) -> str:
+        """After `repull`: have readers use the new answer for one market. Returns its unit."""
+        uid = next(iter(held.selected(self.root, "prices_1m", YESTERDAY)))
+        held.select(self.root, uid, YESTERDAY, 2)
+        return uid
+
     def now_ms(self) -> int:
         return int(self.clock.now * 1000)
 

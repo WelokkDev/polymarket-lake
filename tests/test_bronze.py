@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import gzip
+import os
 from datetime import date, timedelta
 from pathlib import Path
 
+import duckdb
 import pytest
 
 from polymarket_lake.pull import PullRefused
 from polymarket_lake.status import status
-from polymarket_lake.store import build, checks, held, layout, parts
+from polymarket_lake.store import build, checks, held, layout, parquet, parts
 from polymarket_lake.store.build import build_all
 from polymarket_lake.store.landing import LandingWriter
 from polymarket_lake.times import DAY_S, day_of
@@ -28,9 +30,7 @@ def test_the_same_day_pulled_again_is_a_no_op(world: World) -> None:
 
 def test_a_different_answer_is_stored_but_not_read_until_selected(world: World) -> None:
     world.pull()
-    world.poly.price = 0.75
-    world.clock.now += 60
-    r = world.pull(repull_day=date.fromisoformat(YESTERDAY))
+    r = world.repull()
     assert sum(len(b.different) for b in r.built) == 2
     used = held.selected(world.root, "prices_1m", YESTERDAY)
     assert {s.part for s in used.values()} == {1}
@@ -170,6 +170,33 @@ def test_a_missing_file_and_a_leftover_folder_fail_verify(world: World) -> None:
     world.pull()
     part = world.parts()[0]
     (part / "data.parquet").unlink()
-    (part.parent / ".part=9.tmp-1").mkdir()
+    (layout.staging_dir(world.root, "bronze") / f"prices_1m.{part.parent.name}.part=9.tmp-1").mkdir(parents=True)
     issues = parts.verify(world.root)[1]
     assert any("missing" in i for i in issues) and any("interrupted" in i for i in issues)
+
+
+def test_a_glob_over_bronze_finds_whole_parts_only_while_one_is_written(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.pull()
+    real = os.rename
+    seen: list[str] = []
+    errors: list[str] = []
+
+    def looking(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(dst).name.startswith("part="):  # a part made and checked, about to take its place
+            try:
+                seen.extend(
+                    f for (f,) in parquet.query(
+                        f"SELECT DISTINCT filename FROM read_parquet('{world.root}/bronze/*/*/*/data.parquet', "
+                        "hive_partitioning = true, filename = true)"
+                    )
+                )
+            except duckdb.Error as e:  # raised from here, it would fail only the part
+                errors.append(str(e))
+        real(src, dst)
+
+    monkeypatch.setattr(os, "rename", looking)
+    world.repull()
+    assert errors == []
+    assert seen and all(Path(f).parent.name.startswith("part=") for f in seen)

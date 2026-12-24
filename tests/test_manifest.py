@@ -2,29 +2,25 @@ from __future__ import annotations
 
 import json
 import shutil
-from datetime import date
 
 import duckdb
 import httpx
 import pytest
 
 from polymarket_lake.status import status
-from polymarket_lake.store import checks, held, manifest, parts
+from polymarket_lake.store import checks, manifest, parts
 from tests.world import YESTERDAY, World, bronze_payloads, through_manifest, used
 
 
 def test_a_plain_reader_gets_each_window_once_through_the_manifest(world: World) -> None:
     world.pull()
-    world.poly.price = 0.75
-    world.clock.now += 60
-    world.pull(repull_day=date.fromisoformat(YESTERDAY))
+    world.repull()
     everything = [u for u, _, _ in bronze_payloads(world.root) if u.startswith("prices_1m/")]
     read = through_manifest(world.root, "prices_1m")
     assert len(everything) == len(read) + 2
     assert set(read) == used(world.root, "prices_1m")
     assert all('"price":0.25' in p.replace(" ", "") for p in read.values())
-    uid = next(iter(held.selected(world.root, "prices_1m", YESTERDAY)))
-    held.select(world.root, uid, YESTERDAY, 2)
+    uid = world.select_second_answer()
     assert any("behind" in i for i in manifest.issues(world.root))
     assert manifest.sync(world.root) == ["prices_1m"]
     assert '"price":0.75' in through_manifest(world.root, "prices_1m")[uid].replace(" ", "")

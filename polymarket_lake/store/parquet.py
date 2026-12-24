@@ -15,6 +15,12 @@ def query(sql: str, *params: object) -> list[tuple[Any, ...]]:
         return con.execute(sql, params).fetchall()
 
 
+def one_row(con: duckdb.DuckDBPyConnection, sql: str) -> tuple[int, ...]:
+    found = con.execute(sql).fetchone()
+    assert found is not None
+    return tuple(int(v) for v in found)
+
+
 def declare(columns: Columns) -> str:
     return ", ".join(f"{name} {kind}" for name, kind in columns)
 
@@ -22,6 +28,18 @@ def declare(columns: Columns) -> str:
 def copy_out(con: duckdb.DuckDBPyConnection, select: str, file: Path, meta: dict[str, str]) -> None:
     kv = ", ".join(f"{lit(k)}: {lit(v)}" for k, v in meta.items())
     con.execute(f"COPY ({select}) TO {lit(file)} (FORMAT PARQUET, COMPRESSION zstd, KV_METADATA {{{kv}}})")
+
+
+def read(file: Path) -> str:
+    """SQL for the rows of one file, without the columns DuckDB would make of folders like day=."""
+    return f"read_parquet({lit(file)}, hive_partitioning = false)"
+
+
+def differing(con: duckdb.DuckDBPyConnection, table: str, file: Path) -> int:
+    """Rows in `table` or in the file but not in both, counting repeats."""
+    here, there = f"SELECT * FROM {table}", f"SELECT * FROM {read(file)}"
+    (off,) = one_row(con, f"SELECT count(*) FROM (({here} EXCEPT ALL {there}) UNION ALL ({there} EXCEPT ALL {here}))")
+    return off
 
 
 def lit(value: str | Path) -> str:

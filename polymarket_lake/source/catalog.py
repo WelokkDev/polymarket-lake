@@ -18,7 +18,7 @@ _STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})")
 @dataclass(frozen=True, slots=True)
 class Market:
     condition: str
-    token: str  # the first outcome's token (YES)
+    token: str  # the first outcome's token, usually but not always Yes
     question: str
     closed: bool
     created: date | None
@@ -30,7 +30,7 @@ class Market:
 @dataclass
 class Snapshot:
     markets: dict[str, Market]
-    skipped: int  # no pair of tokens yet
+    skipped: int  # not deployed yet: no condition id or no pair of tokens
 
 
 def parse_day(value: object) -> date | None:
@@ -59,7 +59,8 @@ def parse(payloads: Iterable[str]) -> Snapshot:
 
 def _market(raw: dict[str, object]) -> Market | None:
     condition, ids = raw.get("conditionId"), raw.get("clobTokenIds")
-    if not isinstance(condition, str) or not isinstance(ids, str):
+    # Gamma sends an empty condition id until a market is deployed, and markets are keyed by it
+    if not isinstance(condition, str) or not condition or not isinstance(ids, str):
         return None
     try:
         tokens: object = json.loads(ids)

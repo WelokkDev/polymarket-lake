@@ -17,6 +17,12 @@ def lock_path(root: Path) -> Path:
     return root / ".lock"
 
 
+def staging_dir(root: Path, layer: str) -> Path:
+    """Where a layer's folders are made before they are moved into place, and put before they are
+    deleted: outside the layer, so that no glob over it finds one half made."""
+    return root / ".staging" / layer
+
+
 def landing_dir(root: Path) -> Path:
     return root / "landing"
 
@@ -46,6 +52,10 @@ def start_dir(root: Path, stream: str, start: str) -> Path:
     return bronze_dir(root) / stream / f"start={start}"
 
 
+def part_dir(root: Path, stream: str, start: str, part: int) -> Path:
+    return start_dir(root, stream, start) / f"part={part}"
+
+
 def parts(folder: Path) -> dict[int, Path]:
     """A start folder's parts by number, lowest first."""
     if not folder.exists():
@@ -59,7 +69,7 @@ def all_parts(root: Path) -> list[Path]:
 
 
 def unfinished_parts(root: Path) -> list[Path]:
-    return sorted(bronze_dir(root).glob("*/start=*/.part=*"))
+    return sorted(staging_dir(root, "bronze").glob("*"))
 
 
 def manifest_path(root: Path, stream: str) -> Path:

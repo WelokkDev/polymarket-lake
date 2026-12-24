@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from datetime import date
 
-from polymarket_lake.times import DAY_S, ONE_DAY, day_of, midnight, utc
+from polymarket_lake.times import ONE_DAY, days_between, midnight, utc
 from polymarket_lake.values import is_object, is_whole
 
 
@@ -48,7 +48,7 @@ class Unit:
     def days(self) -> Iterator[date]:
         """The UTC days a price window covers."""
         assert self.start_s is not None and self.end_s is not None
-        return (day_of(t) for t in range(self.start_s, self.end_s, DAY_S))
+        return days_between(self.start_s, self.end_s)
 
     def to_json(self) -> dict[str, object]:
         return {k: v for k, v in asdict(self).items() if v is not None}

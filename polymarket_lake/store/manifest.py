@@ -97,17 +97,27 @@ def sync(root: Path) -> list[str]:
     return done
 
 
+def load(con: duckdb.DuckDBPyConnection, root: Path, stream: str, *, fresh: bool = False) -> None:
+    """Make table `m` in `con` the stream's rows: from the file where it is current and from the
+    sidecars where it is not, or with `fresh` all from the sidecars. Writes nothing; a folder whose
+    sidecars cannot be read raises BronzeError naming it."""
+    if fresh:
+        _load(con, root, stream, [], layout.starts(root, stream))
+    else:
+        keep, again, _ = _standing(con, root, stream)
+        _load(con, root, stream, keep, again)
+
+
 def summary(root: Path, stream: str) -> Summary:
     """Counted from the file where it is current and from the sidecars where it is not."""
     with duckdb.connect() as con:
-        keep, again, _ = _standing(con, root, stream)
-        _load(con, root, stream, keep, again)
-        units, not_ok, different = _row(
+        load(con, root, stream)
+        units, not_ok, different = parquet.one_row(
             con,
             "SELECT count(*) FILTER (WHERE used), count(*) FILTER (WHERE NOT used), count(*) FILTER (WHERE answers > 1) "
             "FROM (SELECT bool_or(selected) AS used, count(DISTINCT sha256) FILTER (WHERE ok) AS answers FROM m GROUP BY unit)",
         )
-        (markets,) = _row(con, "SELECT count(DISTINCT token) FROM m WHERE selected")
+        (markets,) = parquet.one_row(con, "SELECT count(DISTINCT token) FROM m WHERE selected")
     return Summary(units, markets, not_ok, different)
 
 
@@ -119,10 +129,10 @@ def issues(root: Path) -> list[str]:
             file = layout.manifest_path(root, stream)
             name = file.relative_to(root).as_posix()
             try:
-                _load(con, root, stream, [], layout.starts(root, stream))
-                (count,) = _row(con, "SELECT count(*) FROM m")
+                load(con, root, stream, fresh=True)
+                (count,) = parquet.one_row(con, "SELECT count(*) FROM m")
                 if file.exists():
-                    off = _differing(con, file)
+                    off = parquet.differing(con, "m", file)
                     if off:
                         out.append(f"{name} is behind bronze ({off} rows differ); run build")
                 elif count:
@@ -206,36 +216,22 @@ def _load(
     for start in again:
         try:
             batch.extend(rows(root, stream, start))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError) as e:
             if not skip_unreadable:
-                raise
+                folder = layout.start_dir(root, stream, start).relative_to(root).as_posix()
+                raise BronzeError(f"{folder}: its sidecars cannot be read ({type(e).__name__}: {e})") from e
         if len(batch) >= _BATCH:
             flush()
     flush()
 
 
 def _write(con: duckdb.DuckDBPyConnection, file: Path, stream: str) -> None:
-    (count,) = _row(con, "SELECT count(*) FROM m")
+    (count,) = parquet.one_row(con, "SELECT count(*) FROM m")
     if not count:
         file.unlink(missing_ok=True)
         return
     with replacing(file) as tmp:
         meta = {"lake.format": FORMAT, "lake.stream": stream}
         parquet.copy_out(con, "SELECT * FROM m ORDER BY start, unit, part", tmp, meta)
-        if _differing(con, tmp):
+        if parquet.differing(con, "m", tmp):
             raise BronzeError(f"{file}: what was read back differs from what was written")
-
-
-def _differing(con: duckdb.DuckDBPyConnection, file: Path) -> int:
-    """Rows that are in `m` or in the file but not in both."""
-    there = f"SELECT {_NAMES} FROM read_parquet({parquet.lit(file)})"
-    (off,) = _row(
-        con, f"SELECT count(*) FROM ((SELECT * FROM m EXCEPT {there}) UNION ALL ({there} EXCEPT SELECT * FROM m))"
-    )
-    return off
-
-
-def _row(con: duckdb.DuckDBPyConnection, sql: str) -> tuple[int, ...]:
-    found = con.execute(sql).fetchone()
-    assert found is not None
-    return tuple(int(v) for v in found)

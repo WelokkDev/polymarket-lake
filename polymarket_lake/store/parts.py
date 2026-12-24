@@ -4,8 +4,6 @@ the checks change."""
 
 from __future__ import annotations
 
-import os
-import shutil
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +12,7 @@ import duckdb
 
 from polymarket_lake import __version__
 from polymarket_lake.store import checks, layout, parquet
-from polymarket_lake.store.files import combined, read_json, sha256_file, write_json
+from polymarket_lake.store.files import combined, read_json, sha256_file, staged_folder, write_json
 from polymarket_lake.store.landing import Fetched, Scan
 from polymarket_lake.units import Unit, unit_from_json
 
@@ -50,14 +48,9 @@ class Written:
 def write(root: Path, batch: Sequence[Fetched], landing: Path, seen: Scan, now_ms: int) -> Written:
     """Store units of one start folder as its next part. Read back and compared before it counts."""
     stream, start = batch[0].unit.place
-    folder = layout.start_dir(root, stream, start)
-    folder.mkdir(parents=True, exist_ok=True)
-    part = max(layout.parts(folder), default=0) + 1
-    final, tmp = folder / f"part={part}", folder / f".part={part}.tmp-{os.getpid()}"
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    tmp.mkdir()
-    try:
+    part = max(layout.parts(layout.start_dir(root, stream, start)), default=0) + 1
+    final = layout.part_dir(root, stream, start, part)
+    with staged_folder(root, final) as tmp:
         file = tmp / layout.DATA
         meta = {"lake.format": FORMAT, "lake.stream": stream, "lake.start": start, "lake.part": str(part)}
         _write_data(file, batch, meta)
@@ -81,10 +74,6 @@ def write(root: Path, batch: Sequence[Fetched], landing: Path, seen: Scan, now_m
             },
         )
         size = sum(p.stat().st_size for p in tmp.iterdir())
-        os.rename(tmp, final)
-    finally:
-        if tmp.exists():
-            shutil.rmtree(tmp)
     return Written(final, not_ok, size)
 
 

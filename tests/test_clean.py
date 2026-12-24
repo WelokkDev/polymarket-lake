@@ -3,7 +3,6 @@ from __future__ import annotations
 import gzip
 import shutil
 from collections.abc import Callable
-from datetime import date
 from pathlib import Path
 
 import httpx
@@ -98,9 +97,7 @@ def _lose_the_part(world: World) -> None:
 
 
 def _hold_only_another_answer(world: World) -> None:
-    world.poly.price = 0.75
-    world.clock.now += 60
-    world.pull(repull_day=date.fromisoformat(YESTERDAY))
+    world.repull()
     shutil.rmtree(_part(world))
 
 

@@ -12,7 +12,11 @@ can still change while the project is a work in progress; each file names its fo
   bronze/<stream>/start=<UTC day>/selection.json      only after `pmlake select`
   manifest/<stream>.parquet
   ledger/<stream>/<UTC day>/<HHMMSS>-<pid>.json
+  .staging/bronze/                                    folders still being written
 ```
+
+A part is made in `.staging/` and moved into `bronze/` only once it is complete, so a glob over
+`bronze/` finds whole folders only.
 
 Streams: `catalog`, `prices_1m`, `prices_5m`, `prices_30m`. All times are UTC.
 
@@ -23,7 +27,7 @@ glob over `bronze` double-counts. Join against the manifest instead:
 
 ```sql
 SELECT d.*
-FROM read_parquet('<data_path>/bronze/prices_1m/*/*/data.parquet', hive_partitioning = true) d
+FROM read_parquet('<data_path>/bronze/prices_1m/start=*/part=*/data.parquet', hive_partitioning = true) d
 JOIN read_parquet('<data_path>/manifest/prices_1m.parquet') m USING (unit, part)
 WHERE m.selected;
 ```
@@ -36,7 +40,7 @@ FROM (
   SELECT m.token,
          unnest(from_json(d.payload->'data',
            '[{"timestamp":"BIGINT","price":"VARCHAR","resolution_seconds":"INTEGER"}]')) AS p
-  FROM read_parquet('<data_path>/bronze/prices_1m/*/*/data.parquet', hive_partitioning = true) d
+  FROM read_parquet('<data_path>/bronze/prices_1m/start=*/part=*/data.parquet', hive_partitioning = true) d
   JOIN read_parquet('<data_path>/manifest/prices_1m.parquet') m USING (unit, part)
   WHERE m.selected
 )
