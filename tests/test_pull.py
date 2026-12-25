@@ -8,7 +8,7 @@ import pytest
 
 from polymarket_lake import plan
 from polymarket_lake.config import Config
-from polymarket_lake.pull import PullRefused
+from polymarket_lake.errors import PullRefused
 from polymarket_lake.store import held, layout, parts
 from polymarket_lake.store.landing import LandingReader
 from polymarket_lake.times import DAY_S, day_of

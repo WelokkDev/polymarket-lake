@@ -28,14 +28,14 @@ class Clock:
 
 def market(n: int, **over: object) -> dict[str, object]:
     return {
-        "id": str(1000 + n), "conditionId": f"0xc{n}", "clobTokenIds": json.dumps([f"{n}01", f"{n}02"]), "question": f"Will {n} happen?",
+        "id": str(1000 + n), "slug": f"will-{n}-happen", "conditionId": f"0xc{n}", "clobTokenIds": json.dumps([f"{n}01", f"{n}02"]), "question": f"Will {n} happen?",
         "outcomes": '["Yes", "No"]',
         "closed": False, "createdAt": "2029-01-01T00:00:00Z", "volume24hr": 5000.0, "volume1wk": 9000.0,
     } | over
 
 
 def event(n: int, *markets: dict[str, object], **over: object) -> dict[str, object]:
-    return {"id": str(n), "title": f"Event {n} “quoted” \\ é 漢\t", "markets": list(markets)} | over
+    return {"id": str(n), "slug": f"event-{n}", "title": f"Event {n} “quoted” \\ é 漢\t", "markets": list(markets)} | over
 
 
 @dataclass
@@ -51,6 +51,8 @@ class FakePolymarket:
     die_after: int | None = None
     settled: dict[str, float] = field(default_factory=lambda: dict[str, float]())
     born: dict[str, int] = field(default_factory=lambda: dict[str, int]())  # token -> its first trade
+    died: dict[str, int] = field(default_factory=lambda: dict[str, int]())  # token -> when it stopped trading
+    skipped: set[int] = field(default_factory=lambda: set[int]())  # buckets Polymarket leaves out, for every token
 
     def client(self) -> Client:
         http = httpx.Client(transport=httpx.MockTransport(self.handle))
@@ -80,7 +82,8 @@ class FakePolymarket:
         start, end, bucket = int(q["start"]), int(q["end"]), int(q["bucket_seconds"])
         keep = {60: 7, 300: 60, 1800: 90}[bucket] * DAY_S
         first = max(self.clock.now - keep, self.born.get(q["token_id"], 0))
-        times = [t for t in range(start, end, bucket) if t >= first]
+        last = self.died.get(q["token_id"], end)
+        times = [t for t in range(start, min(end, last), bucket) if t >= first and t not in self.skipped]
         outcome = self.settled.get(q["token_id"])
         at = int(q.get("cursor", "0"))
         points = [{"timestamp": t, "price": self.price, "resolution_seconds": bucket} for t in times]

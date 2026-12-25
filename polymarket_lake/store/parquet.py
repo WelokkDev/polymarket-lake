@@ -21,6 +21,12 @@ def one_row(con: duckdb.DuckDBPyConnection, sql: str) -> tuple[int, ...]:
     return tuple(int(v) for v in found)
 
 
+def records(cur: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
+    """The rows of the query just run on `cur`, each by column name."""
+    names = [d[0] for d in cur.description]
+    return [dict(zip(names, row, strict=True)) for row in cur.fetchall()]
+
+
 def declare(columns: Columns) -> str:
     return ", ".join(f"{name} {kind}" for name, kind in columns)
 

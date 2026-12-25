@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO
 
+from polymarket_lake.errors import LockHeld
 from polymarket_lake.store import layout
 
 if sys.platform == "win32":
@@ -19,10 +20,6 @@ else:
 
     def _take(f: IO[bytes]) -> None:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-class LockHeld(Exception):
-    pass
 
 
 @contextmanager

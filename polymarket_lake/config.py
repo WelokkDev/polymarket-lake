@@ -7,6 +7,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from polymarket_lake.errors import ConfigError
 from polymarket_lake.values import is_list, is_number, is_object, is_whole
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -15,10 +16,6 @@ ENV_PATH = "POLYMARKET_LAKE_PATH"
 DEFAULT_KEEP_DAYS = 7
 DEFAULT_MIN_VOLUME = 1000.0
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-
-
-class ConfigError(ValueError):
-    pass
 
 
 @dataclass(frozen=True, slots=True)

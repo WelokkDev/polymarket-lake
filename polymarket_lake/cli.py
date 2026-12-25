@@ -4,9 +4,18 @@
     build     move finished landing files into bronze, update the manifest and silver, then clean
     verify    check every bronze and silver file against its recorded hashes, and the manifest
               and silver against bronze
-    status    what is held, what is waiting, and when the next day of prices expires
+    status    what is held, what is waiting, and when the next day of prices expires; or,
+              given a market, which days of its prices are held
     clean     delete landing files whose bronze copy was verified keep_days ago
     select    which version of a re-pulled window readers use
+
+    find      markets whose question, slug or event holds every word given
+    show      everything held about one market
+    price     a market's price known at an instant; for several markets, a table
+    sql       a query over the lake's views (see README.md)
+
+A market is named by its slug, a polymarket.com link, or the start of one of its ids. Times name
+their zone: 2026-11-29T14:30Z, or 2026-11-29 09:30 America/New_York.
 
 Settings: polymarket-lake.toml (start from polymarket-lake.example.toml)."""
 
@@ -16,32 +25,32 @@ import argparse
 import json
 import sys
 import time
-from dataclasses import asdict, dataclass
+from collections.abc import Callable
+from dataclasses import asdict
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+import duckdb
+
 from polymarket_lake import config
 from polymarket_lake.config import Config
-from polymarket_lake.pull import Puller, PullRefused
+from polymarket_lake.errors import LakeError
+from polymarket_lake.pull import Puller
+from polymarket_lake.query import commands
+from polymarket_lake.query.lake import Lake
+from polymarket_lake.report import Report
 from polymarket_lake.silver import build as silver
 from polymarket_lake.silver.verify import verify as verify_silver
 from polymarket_lake.source.client import Client
 from polymarket_lake.status import status
 from polymarket_lake.store import clean, held, manifest, parts
 from polymarket_lake.store.build import Built, build_all
-from polymarket_lake.store.lock import LockHeld, lock
+from polymarket_lake.store.lock import lock
 from polymarket_lake.times import Clock, to_ms
 
 OK, PROBLEM, REFUSED = 0, 1, 2
 _clock: Clock = time.time
-
-
-@dataclass
-class Report:
-    payload: dict[str, Any]
-    lines: list[str]
-    ok: bool = True
 
 
 def _size(n: float) -> str:
@@ -170,6 +179,8 @@ def _cmd_verify(cfg: Config, args: argparse.Namespace) -> Report:
 
 
 def _cmd_status(cfg: Config, args: argparse.Namespace) -> Report:
+    if args.market is not None:
+        return _read(cfg, lambda lake: commands.coverage(lake, args.market))
     s = status(cfg.root, clock=_clock)
     lines = [f"lake: {s.root}"]
     for t in s.streams:
@@ -216,9 +227,32 @@ def _cmd_select(cfg: Config, args: argparse.Namespace) -> Report:
     return Report({"unit": use.unit.id, "part": use.part} | layer.payload, lines, layer.ok)
 
 
+def _read(cfg: Config, question: Callable[[Lake], Report]) -> Report:
+    with Lake(cfg.root) as lake:
+        for listing in lake.skipped:
+            _say(f"skipped a catalog listing that cannot be read: {listing}")
+        return question(lake)
+
+
+def _cmd_find(cfg: Config, args: argparse.Namespace) -> Report:
+    return _read(cfg, lambda lake: commands.find(lake, args.words, tag=args.tag, open_only=args.open, limit=args.limit))
+
+
+def _cmd_show(cfg: Config, args: argparse.Namespace) -> Report:
+    return _read(cfg, lambda lake: commands.show(lake, args.market))
+
+
+def _cmd_price(cfg: Config, args: argparse.Namespace) -> Report:
+    return _read(cfg, lambda lake: commands.prices(lake, args.markets, args.at, max_age=args.max_age))
+
+
+def _cmd_sql(cfg: Config, args: argparse.Namespace) -> Report:
+    return _read(cfg, lambda lake: commands.sql(lake, args.query))
+
+
 _COMMANDS = {
     "pull": _cmd_pull, "build": _cmd_build, "verify": _cmd_verify, "status": _cmd_status, "clean": _cmd_clean,
-    "select": _cmd_select,
+    "select": _cmd_select, "find": _cmd_find, "show": _cmd_show, "price": _cmd_price, "sql": _cmd_sql,
 }
 
 
@@ -236,6 +270,19 @@ def _parser() -> argparse.ArgumentParser:
     cmd["select"].add_argument("unit")
     cmd["select"].add_argument("--start", **day, required=True)
     cmd["select"].add_argument("--part", type=int, required=True)
+    cmd["status"].add_argument("market", nargs="?", default=None, help="a market: which days of its prices are held")
+    cmd["find"].add_argument("words", nargs="*", help="words the question, slug or event must all hold")
+    cmd["find"].add_argument("--tag", default=None, help="only markets listed under this tag")
+    cmd["find"].add_argument("--open", action="store_true", help="only markets still open")
+    cmd["find"].add_argument("--limit", type=int, default=50, help="markets shown, most traded first (default 50)")
+    cmd["show"].add_argument("market")
+    cmd["price"].add_argument("markets", nargs="+", metavar="market")
+    cmd["price"].add_argument("--at", required=True, help="the instant, with its zone")
+    cmd["price"].add_argument(
+        "--max-age", type=float, default=None, metavar="SECONDS",
+        help="stale when older than this; by default, when not the newest price its series could have",
+    )
+    cmd["sql"].add_argument("query", help="the query, or - to read it from standard input")
     return p
 
 
@@ -243,13 +290,13 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         report = _COMMANDS[args.cmd](config.load(args.config), args)
-    except (config.ConfigError, PullRefused, LockHeld, parts.BronzeError) as e:
+    except (LakeError, duckdb.Error) as e:
         print(f"REFUSED: {e}", file=sys.stderr)
         return REFUSED
     except KeyboardInterrupt:
         print("stopped; run pull again to continue", file=sys.stderr)
         return PROBLEM
-    print(json.dumps(report.payload, indent=2) if args.json else "\n".join(report.lines))
+    print(json.dumps(report.payload, indent=2, default=commands.jsonable) if args.json else "\n".join(report.lines))
     return OK if report.ok else PROBLEM
 
 

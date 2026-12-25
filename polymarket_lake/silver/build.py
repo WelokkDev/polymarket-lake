@@ -14,13 +14,13 @@ from pathlib import Path
 
 import duckdb
 
+from polymarket_lake.errors import BronzeError
 from polymarket_lake.silver import transform
 from polymarket_lake.silver.days import SilverError, day_builder
 from polymarket_lake.silver.inputs import ended, up_to_date, wanted
 from polymarket_lake.silver.tables import TABLES, Table
 from polymarket_lake.store import layout
 from polymarket_lake.store.files import remove_folder
-from polymarket_lake.store.parts import BronzeError
 from polymarket_lake.times import Clock, to_ms
 
 

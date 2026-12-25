@@ -16,9 +16,9 @@ from pathlib import Path
 
 import duckdb
 
+from polymarket_lake.errors import BronzeError
 from polymarket_lake.store import checks, held, layout, parquet
 from polymarket_lake.store.files import replacing, sha256_file
-from polymarket_lake.store.parts import BronzeError
 from polymarket_lake.units import STREAMS
 
 FORMAT = "polymarket-lake.manifest.v1"

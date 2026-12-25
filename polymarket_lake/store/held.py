@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from polymarket_lake.errors import BronzeError
 from polymarket_lake.store import layout, parts
 from polymarket_lake.store.files import read_json, write_json
 from polymarket_lake.units import Unit, unit_from_json
@@ -80,9 +81,9 @@ def select(root: Path, unit_id: str, start: str, part: int) -> Stored:
     found = versions(root, stream, start).get(unit_id, [])
     use = next((s for s in found if s.part == part), None)
     if use is None:
-        raise parts.BronzeError(f"{unit_id} has no version in part {part}; held: {[s.part for s in found] or 'none'}")
+        raise BronzeError(f"{unit_id} has no version in part {part}; held: {[s.part for s in found] or 'none'}")
     if not use.ok:
-        raise parts.BronzeError(f"{unit_id} part {part} failed its checks: {'; '.join(use.problems)}")
+        raise BronzeError(f"{unit_id} part {part} failed its checks: {'; '.join(use.problems)}")
     chosen = overrides(root, stream, start) | {unit_id: part}
     write_json(layout.start_dir(root, stream, start) / layout.SELECTION, chosen)
     return use

@@ -6,7 +6,8 @@ in tables.py and of the files it runs, so changing either rebuilds every day of 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from datetime import date
 from importlib import resources
 from pathlib import Path
@@ -57,6 +58,31 @@ def prepare(con: duckdb.DuckDBPyConnection, table: Table) -> None:
     con.execute(f"CREATE OR REPLACE TEMP TABLE pages ({parquet.declare(parts.COLUMNS)})")
     for name in files(table):
         con.execute(text(name))
+
+
+@contextmanager
+def prepared(con: duckdb.DuckDBPyConnection, table: Table) -> Generator[None]:
+    """`prepare`, for a connection that has other uses: when the block ends, the tables, views and
+    macros made on it meanwhile are dropped."""
+    before = _made(con)
+    try:
+        prepare(con, table)
+        yield
+    finally:
+        for kind, name in sorted(_made(con) - before):
+            con.execute(f"DROP {kind} {name}")
+
+
+def _made(con: duckdb.DuckDBPyConnection) -> set[tuple[str, str]]:
+    """What a transform can leave on a connection: temporary tables and views, and macros."""
+    return set(
+        con.execute(
+            "SELECT 'TABLE', table_name FROM duckdb_tables() WHERE temporary AND NOT internal "
+            "UNION ALL SELECT 'VIEW', view_name FROM duckdb_views() WHERE temporary AND NOT internal "
+            "UNION ALL SELECT if(function_type = 'table_macro', 'MACRO TABLE', 'MACRO'), function_name "
+            "FROM duckdb_functions() WHERE function_type IN ('macro', 'table_macro') AND NOT internal"
+        ).fetchall()
+    )
 
 
 def read(con: duckdb.DuckDBPyConnection, root: Path, table: Table, inputs: Sequence[Input]) -> list[Page]:

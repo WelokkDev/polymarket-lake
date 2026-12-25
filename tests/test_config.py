@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 
 from polymarket_lake import config
-from polymarket_lake.config import ConfigError, load
+from polymarket_lake.config import load
+from polymarket_lake.errors import ConfigError
 
 
 @pytest.fixture(autouse=True)

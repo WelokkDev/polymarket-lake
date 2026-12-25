@@ -6,9 +6,10 @@ from pathlib import Path
 import pytest
 
 from polymarket_lake import cli
+from polymarket_lake.errors import LockHeld
 from polymarket_lake.status import status
 from polymarket_lake.store import held, layout
-from polymarket_lake.store.lock import LockHeld, lock
+from polymarket_lake.store.lock import lock
 from polymarket_lake.times import DAY_S
 from tests.fake import MIDNIGHT
 from tests.world import YESTERDAY, World, through_manifest

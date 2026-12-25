@@ -8,7 +8,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from polymarket_lake.pull import PullRefused
+from polymarket_lake.errors import BronzeError, PullRefused
 from polymarket_lake.status import status
 from polymarket_lake.store import build, checks, held, layout, parquet, parts
 from polymarket_lake.store.build import build_all
@@ -38,7 +38,7 @@ def test_a_different_answer_is_stored_but_not_read_until_selected(world: World) 
     assert '"price":0.25' in used[uid].payloads()[0].replace(" ", "")
     held.select(world.root, uid, YESTERDAY, 2)
     assert '"price":0.75' in held.selected(world.root, "prices_1m", YESTERDAY)[uid].payloads()[0].replace(" ", "")
-    with pytest.raises(parts.BronzeError, match="no version in part 9"):
+    with pytest.raises(BronzeError, match="no version in part 9"):
         held.select(world.root, uid, YESTERDAY, 9)
     assert next(t for t in status(world.root).streams if t.stream == "prices_1m").different == 2
 

@@ -10,11 +10,12 @@ from pathlib import Path
 
 import duckdb
 
-from polymarket_lake import __version__
+from polymarket_lake.errors import BronzeError
 from polymarket_lake.store import checks, layout, parquet
 from polymarket_lake.store.files import combined, read_json, sha256_file, staged_folder, write_json
 from polymarket_lake.store.landing import Fetched, Scan
 from polymarket_lake.units import Unit, unit_from_json
+from polymarket_lake.version import __version__
 
 FORMAT = "polymarket-lake.bronze.v1"
 COLUMNS = (
@@ -29,10 +30,6 @@ COLUMNS = (
     ("end_s", "BIGINT"),
     ("payload", "VARCHAR"),
 )
-
-
-class BronzeError(Exception):
-    pass
 
 
 # ---------- writing ----------

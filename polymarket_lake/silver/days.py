@@ -13,20 +13,17 @@ from pathlib import Path
 
 import duckdb
 
-from polymarket_lake import __version__
 from polymarket_lake.silver import checks, transform
 from polymarket_lake.silver.checks import NONE, MarketKey, Stats, Values, Window
 from polymarket_lake.silver.inputs import FORMAT, Input, inputs_sha256
-from polymarket_lake.silver.tables import PriceTable, Table
+from polymarket_lake.silver.tables import COVERAGE, PriceTable, Table
 from polymarket_lake.silver.transform import Page
 from polymarket_lake.store import layout, parquet
 from polymarket_lake.store.files import sha256_file, staged_folder, write_json
 from polymarket_lake.times import midnight
 from polymarket_lake.values import is_list
+from polymarket_lake.version import __version__
 
-COVERAGE = (
-    ("market", "VARCHAR"), ("rows", "BIGINT"), ("first_s", "BIGINT"), ("last_s", "BIGINT"), ("sha256", "VARCHAR"),
-)
 _SHOWN = 3  # problems named when a day is refused
 
 

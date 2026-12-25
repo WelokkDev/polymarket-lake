@@ -11,6 +11,7 @@ from datetime import date, timedelta
 
 from polymarket_lake import plan
 from polymarket_lake.config import Config
+from polymarket_lake.errors import PullRefused
 from polymarket_lake.source import catalog, routes
 from polymarket_lake.source.client import Client, RequestFailed
 from polymarket_lake.store import manifest
@@ -30,10 +31,6 @@ from polymarket_lake.units import (
 
 MAX_PAGES = 200
 GIVE_UP_AFTER = 10  # failures in a row
-
-
-class PullRefused(Exception):
-    pass
 
 
 class _GaveUp(Exception):

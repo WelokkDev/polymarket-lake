@@ -35,3 +35,8 @@ MARKETS = Table(
     order=("market_id", "listing", "page", "event_id"), line="to_json(s)::VARCHAR",
 )
 TABLES = (*PRICES, MARKETS)
+
+# the columns of a day's coverage.parquet, for every table
+COVERAGE = (
+    ("market", "VARCHAR"), ("rows", "BIGINT"), ("first_s", "BIGINT"), ("last_s", "BIGINT"), ("sha256", "VARCHAR"),
+)
