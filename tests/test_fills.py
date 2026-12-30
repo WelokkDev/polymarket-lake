@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import gzip
+import itertools
 import json
+import shutil
 from collections.abc import Iterator
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import duckdb
 import httpx
 import pytest
 
@@ -288,9 +291,9 @@ def test_a_trade_that_does_not_add_up_is_kept_named_and_marked(world: World) -> 
         assert lake.sql("SELECT DISTINCT tx, count(*) FROM fills WHERE NOT balanced GROUP BY tx").fetchall() == [(bad, 2)]
         assert lake.sql("SELECT count(*), count(*) FILTER (WHERE balanced) FROM trades").fetchall() == [(6, 5)]
         asked = [utc(at(5, 18)), utc(at(3, 18))]
-        found = lake.sql("SELECT unbalanced_24h, shares_24h FROM traded_before(['0xc1'], [?, ?]) ORDER BY asked_at", asked)
+        found = lake.sql("SELECT unbalanced, shares FROM traded_before(['0xc1'], [?, ?]) ORDER BY asked_at", asked)
         assert found.fetchall()[1] == (0, Decimal("12.5"))
-        assert lake.sql("SELECT unbalanced_24h FROM traded_before(['0xc1'], [?])", [utc(at(4, 6))]).fetchall() == [(1,)]
+        assert lake.sql("SELECT unbalanced FROM traded_before(['0xc1'], [?])", [utc(at(4, 6))]).fetchall() == [(1,)]
         assert [f.balanced for f in lake.fills("will-1-happen", utc(at(5)), utc(at(3)), makers=True)] == [False] * 2 + [True] * 3
         assert lake.show("will-1-happen").unbalanced == [BORN]
 
@@ -454,13 +457,94 @@ def test_trades_count_each_trade_once(world: World) -> None:
         ]
 
 
+def test_what_was_traded_before_a_moment_is_its_24_hours_or_nothing(world: World) -> None:
+    with built(world) as lake:
+        def traded(condition: str, moment: float) -> tuple[object, ...]:
+            query = "SELECT shares, usd FROM traded_before([?], [?::TIMESTAMPTZ])"
+            return lake.sql(query, [condition, utc(moment)]).fetchall()[0]
+
+        # neither the trade half an hour too early, nor the one half an hour from now
+        assert traded("0xc1", at(1, 12.5)) == (Decimal("12.5"), Decimal("3.125"))
+        assert traded("0xc1", at(1)) == (Decimal("12.5"), Decimal("3.125"))  # the one 24 hours ago, not the one now
+        assert traded("0xc2", at(1, 12.5)) == (0, 0)
+        assert traded("0xc1", at(5, 6)) == traded("0xc1", at(0, 6)) == (None, None)  # a day of it is not held
+
+
+def test_what_was_traded_in_any_number_of_hours_adds_up_or_is_missing(world: World) -> None:
+    del world.poly.fills["0xc1"][-1]  # the first trade loses a maker
+    with built(world) as lake:
+        trades = lake.fills("will-1-happen", utc(at(5, 0)), utc(at(0, 0)))
+        held, end = utc(at(5, 0)), utc(at(0, 0))
+        times = [utc(at(d, h)) for d in (5, 4, 3, 1, 0) for h in (0, 12, 12.5, 23)]
+        seen: set[str] = set()
+        for hours in (0.5, 6, 24, 36, 72, 120):
+            found = lake.traded_before(["will-1-happen", "will-2-happen"], times, hours=hours)
+            assert found.columns == ["slug", "condition", "token", "asked_at", "trades", "shares", "usd", "unbalanced"]
+            rows = found.fetchall()
+            assert [(r[0], r[3]) for r in rows] == list(itertools.product(("will-1-happen", "will-2-happen"), sorted(times)))
+            for slug, _, _, t, *sums in rows:
+                start = t - timedelta(hours=hours)
+                inside = [f for f in trades if start <= f.at < t] if slug == "will-1-happen" else []
+                if start < held or t > end:
+                    assert sums == [None] * 4, (slug, t, hours)
+                    seen.add("not held")
+                else:
+                    assert sums == [
+                        len(inside), sum(f.size for f in inside), sum(f.usd for f in inside), sum(not f.balanced for f in inside),
+                    ], (slug, t, hours)
+                    seen.add("some" if inside else "none")
+        assert seen == {"not held", "some", "none"}
+
+
+def test_a_day_missing_inside_the_hours_makes_them_missing(world: World) -> None:
+    built(world).close()
+    shutil.rmtree(layout.silver_table_dir(world.root, "fills") / f"day={TODAY - timedelta(days=3)}")
+    with Lake(world.root) as lake:
+        def shares(moment: int, hours: float) -> object:
+            return lake.traded_before("will-1-happen", utc(moment), hours=hours).fetchall()[0][5]
+
+        assert shares(at(1), 48) is None and shares(at(1), 72) is None  # its ends are held, but not its middle
+        assert shares(at(1, 0), 24) == Decimal("12.5")
+        assert shares(at(2, 0), 0.5) is None and shares(at(3, 0), 24) == Decimal("12.5")  # midnight ends the day before
+
+
+def test_hours_that_mean_nothing_are_refused(world: World) -> None:
+    with built(world) as lake:
+        for hours in (0, -1, float("nan"), float("inf")):
+            with pytest.raises(TimeRefused, match="above 0"):
+                lake.traded_before("will-1-happen", utc(at(1)), hours=hours)
+        for hours in (0, -1, -48, None):
+            for moment in (at(1), at(1, 0)):  # at midnight, the hours could touch no day at all
+                with pytest.raises(duckdb.Error, match="above 0"):
+                    lake.sql("FROM traded_before(['0xc1'], [?], hours := ?)", [utc(moment), hours]).fetchall()
+
+
+def test_prices_and_trades_join_into_one_table(world: World) -> None:
+    world.cfg = watching_fills(world.root)
+    world.poly.open.append(event(2, young(3, conditionId="", clobTokenIds=None)))  # not deployed yet
+    with built(world) as lake:
+        markets, times = lake.find("happen"), [utc(at(2, 18)), utc(at(1, 18))]
+        prices, day, week = lake.prices_at(markets, times), lake.traded_before(markets, times), lake.traded_before(markets, times, hours=48)
+        ids = "slug, condition, token, asked_at"
+        both = prices.join(day, ids, how="left").project("slug, asked_at, price, status, shares")
+        price = Decimal("0.25")
+        assert sorted(both.fetchall()) == [
+            ("will-1-happen", times[0], price, "ok", Decimal("12.5")), ("will-1-happen", times[1], price, "ok", Decimal("12.504")),
+            ("will-2-happen", times[0], price, "ok", 0), ("will-2-happen", times[1], price, "ok", 0),
+            ("will-3-happen", times[0], None, "not_covered", None), ("will-3-happen", times[1], None, "not_covered", None),
+        ]
+        assert len(day.set_alias("day").join(week.set_alias("week"), ids).fetchall()) == 4
+        own = lake.traded_before(["will-2-happen", "will-1-happen"], times, paired=True).fetchall()
+        assert [(r[0], r[3], r[5]) for r in own] == [("will-2-happen", times[0], 0), ("will-1-happen", times[1], Decimal("12.504"))]
+
+
 def test_a_large_trade_is_worth_its_exact_price(world: World) -> None:
     world.poly.fills["0xc1"] = trade(1, at(2), "98765432.123456", price="0.0123456789")
     worth = Decimal("98765432.123456") * Decimal("0.0123456789")
     with built(world) as lake:
         assert lake.sql("SELECT usd FROM trades").fetchall() == [(worth,)]
         assert [f.usd for f in lake.fills("will-1-happen", utc(at(2)), utc(at(1)))] == [worth]
-        day_after = lake.sql("SELECT usd_24h FROM traded_before(['0xc1'], [?::TIMESTAMPTZ])", [utc(at(2, 18))])
+        day_after = lake.sql("SELECT usd FROM traded_before(['0xc1'], [?::TIMESTAMPTZ])", [utc(at(2, 18))])
         assert day_after.fetchall() == [(worth,)]
 
 

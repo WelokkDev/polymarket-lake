@@ -8,7 +8,7 @@
     price_coverage                       the price tables' rows of `coverage`, with bucket_s
     markets_latest                       a row per market: the newest that was listed
     prices_at, prices_asof, price_asof   macros: the price known at an instant (sql/prices.sql)
-    traded_before                        macro: the day's trading before an instant (sql/trades.sql)
+    traded_before                        macro: what was traded in the hours before an instant (sql/trades.sql)
 
 Silver builds a catalog day only once it has ended, so `markets_latest` also reads the bronze
 listings of days silver does not hold yet, with silver's own SQL."""
@@ -32,13 +32,16 @@ def create(con: duckdb.DuckDBPyConnection, root: Path) -> list[str]:
     """Make them all on a new connection. Returns the catalog listings `markets_latest` leaves out
     because they cannot be read, and why."""
     con.execute("SET TimeZone = 'UTC'")
+    # DuckDB plans a list given as a parameter as one row, and would join it as of a time by nested
+    # loops: a year of days for thousands of markets then takes minutes instead of seconds
+    con.execute("SET asof_loop_join_threshold = 0")
     for table in TABLES:
         _silver(con, root, table)
     con.execute(f"CREATE VIEW prices AS {' UNION ALL BY NAME '.join(f'SELECT * FROM {t.name}' for t in PRICES)}")
     _coverage(con, root)
     skipped = _listed(con, root)
     _markets_latest(con)
-    for name in ("prices.sql", "trades.sql"):
+    for name in ("asked.sql", "prices.sql", "trades.sql"):
         con.execute(resources.files("polymarket_lake.query").joinpath("sql", name).read_text(encoding="utf-8"))
     return skipped
 

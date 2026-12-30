@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import duckdb
 
@@ -16,6 +17,16 @@ from polymarket_lake.store import parquet
 _LINK = re.compile(r"polymarket\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?(event|market)/([^/?#\s]+)(?:/([^/?#\s]+))?", re.I)
 # SQL: whether market `m` has exactly the name {0}
 _EXACT = "m.slug = {0} OR m.market_id = {0} OR m.token = {0} OR lower(m.condition) = lower({0})"
+
+
+class Ids(NamedTuple):
+    """What a market is known by. It has no condition or token until it is deployed; a token the
+    catalog does not list has no slug or market id."""
+
+    slug: str | None
+    condition: str | None
+    token: str | None
+    market_id: str | None
 
 
 def resolve(con: duckdb.DuckDBPyConnection, ref: str) -> LatestMarket:
@@ -41,15 +52,15 @@ def resolve(con: duckdb.DuckDBPyConnection, ref: str) -> LatestMarket:
     raise NotFound(f"no market is named {ref!r}: give its slug, a polymarket.com link, or the start of an id")
 
 
-def exact_tokens(con: duckdb.DuckDBPyConnection, names: Sequence[str]) -> dict[str, list[str | None]]:
-    """For each of these names that is exactly a market's, the tokens of the markets it names."""
-    out: dict[str, list[str | None]] = {}
-    for name, token in con.execute(
-        "SELECT r.name, m.token FROM (SELECT unnest(?::VARCHAR[]) AS name) r "
+def exact_ids(con: duckdb.DuckDBPyConnection, names: Sequence[str]) -> dict[str, list[Ids]]:
+    """For each of these names that is exactly a market's, the markets it names."""
+    out: dict[str, list[Ids]] = {}
+    for name, *ids in con.execute(
+        "SELECT r.name, m.slug, m.condition, m.token, m.market_id FROM (SELECT DISTINCT unnest(?::VARCHAR[]) AS name) r "
         f"JOIN markets_latest m ON {_EXACT.format('r.name')}",
         [list(names)],
     ).fetchall():
-        out.setdefault(name, []).append(token)
+        out.setdefault(name, []).append(Ids(*ids))
     return out
 
 

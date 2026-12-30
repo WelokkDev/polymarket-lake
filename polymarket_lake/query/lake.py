@@ -3,14 +3,16 @@ views and macros in views.py. It holds no data of its own and writes nothing."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import itertools
+import math
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import duckdb
 
 from polymarket_lake import config
-from polymarket_lake.errors import NotCovered, NotFound, TimeRefused
+from polymarket_lake.errors import LakeError, NotCovered, NotFound, TimeRefused
 from polymarket_lake.query import views
 from polymarket_lake.query.answers import (
     CoverageRun,
@@ -22,9 +24,11 @@ from polymarket_lake.query.answers import (
     Price,
     PricePoint,
 )
-from polymarket_lake.query.refs import exact_tokens, resolve
+from polymarket_lake.query.refs import Ids, exact_ids, resolve
 from polymarket_lake.store import parquet
 from polymarket_lake.times import aware, instant
+
+MarketRef = str | FoundMarket | LatestMarket  # a slug, a link or the start of an id; or what `find` or `market` gave
 
 
 def connect(data_path: str | Path | None = None, *, settings: Path | None = None) -> Lake:
@@ -41,6 +45,7 @@ class Lake:
         self.con = duckdb.connect()
         # catalog listings left out because they cannot be read, and why
         self.skipped = views.create(self.con, root)
+        self._asked = itertools.count(1)
 
     def close(self) -> None:
         self.con.close()
@@ -126,7 +131,7 @@ class Lake:
 
     def price_asof(self, ref: str, at: datetime | str, *, max_age: timedelta | float | None = None) -> Price:
         """The market's price known at `at`. Refused if the lake does not hold that day for it."""
-        token = self._token(ref)
+        token = self._one(ref).token
         if token is None:
             raise NotCovered(f"{ref!r} has no outcome tokens yet: it is not deployed")
         (found,) = self._asof([token], at, max_age)
@@ -140,9 +145,26 @@ class Lake:
     ) -> list[Price]:
         """Each market's price known at `at`, in the order asked; one the lake does not hold for that
         day has price None and status not_covered."""
-        tokens = self._tokens(refs)
+        tokens = [ids.token for ids in self._ids(refs)]
         by_token = {p.token: p for p in self._asof(tokens, at, max_age)}
         return [by_token[t] for t in tokens]
+
+    def prices_at(
+        self, markets: MarketRef | Iterable[MarketRef], times: datetime | str | Iterable[datetime | str], *,
+        paired: bool = False, max_age: timedelta | float | None = None,
+    ) -> duckdb.DuckDBPyRelation:
+        """The price of each market known at each time: a row for every market and time, whether or not
+        the lake holds it. With `paired`, each market only at the time in the same place in its list.
+        Rows are by market, then time, each once: match them by those columns, not by place in your lists.
+
+        Columns: slug, condition, token, asked_at, then price, ts, bucket_s, known_at, age_s and status,
+        as in sql/prices.sql. price is NULL if status is no_price or not_covered. A market not deployed
+        yet has no condition or token; for a token the catalog does not list, slug is the token.
+
+        The result is a DuckDB relation: nothing is read until it is, and then while the lake is open.
+        Take it out with fetchall(), df() (needs pandas) or pl() (needs polars and pyarrow), or join it to
+        `traded_before` on its first four columns, with how="left" to keep the markets without ids."""
+        return self._at("prices_at", "token", markets, times, paired, "max_age_s", _seconds(max_age))
 
     # ---------- fills ----------
 
@@ -163,7 +185,7 @@ class Lake:
         """The market's trades from `start` up to `end`, oldest first, as their takers' fills: one per
         trade, so sizes can be added up. With `makers`, the other side's fills too, each trade's after
         its taker's. Refused if the lake does not hold every day of it."""
-        begin, until = (instant(t) if isinstance(t, str) else aware(t) for t in (start, end))
+        begin, until = _moment(start), _moment(end)
         if until <= begin:
             raise TimeRefused(f"{until.isoformat()} is not after {begin.isoformat()}")
         market = self.market(ref)
@@ -183,34 +205,92 @@ class Lake:
         )
         return [Fill(**row) for row in parquet.records(found)]
 
+    def traded_before(
+        self, markets: MarketRef | Iterable[MarketRef], times: datetime | str | Iterable[datetime | str], *,
+        hours: float = 24, paired: bool = False,
+    ) -> duckdb.DuckDBPyRelation:
+        """What was traded in each market in the `hours` before each time: a row for every market and
+        time. With `paired`, each market only at the time in the same place in its list.
+
+        Columns: slug, condition, token, asked_at, then trades, shares, usd, and unbalanced: how many of
+        those trades do not add up, and may be wrong. All four are NULL unless the lake holds the
+        market's fills for every UTC day the hours touch; 0 means it does, and nothing was traded. A
+        window that starts before the market did is not held.
+
+        A DuckDB relation, with its rows in the same order as `prices_at`."""
+        if not (math.isfinite(hours) and hours > 0):
+            raise TimeRefused(f"hours must be a number above 0, not {hours}")
+        return self._at("traded_before", "condition", markets, times, paired, "hours", float(hours))
+
     # ---------- naming a market ----------
 
-    def _token(self, ref: str) -> str | None:
-        """The token of the market `ref` names, or None if it is not deployed yet."""
+    def _one(self, ref: str) -> Ids:
         try:
-            return self.market(ref).token
+            return _ids_of(self.market(ref))
         except NotFound:
             # a token the catalog does not list, but whose prices are held
-            if self.con.execute("SELECT 1 FROM price_coverage WHERE market = ? LIMIT 1", [ref.strip()]).fetchone():
-                return ref.strip()
+            token = ref.strip()
+            held = self.con.execute(
+                "SELECT any_value(p.condition) FROM price_coverage c LEFT JOIN prices p ON p.token = c.market "
+                "WHERE c.market = ? HAVING count(*) > 0",
+                [token],
+            ).fetchall()
+            if held:
+                return Ids(None, held[0][0], token, None)
             raise
 
-    def _tokens(self, refs: Sequence[str]) -> list[str | None]:
-        """Like `_token` for each, with the names that fit exactly one market found in one query."""
-        exact = exact_tokens(self.con, [ref.strip() for ref in refs])
-        out: list[str | None] = []
-        for ref in refs:
-            found = exact.get(ref.strip(), [])
-            out.append(found[0] if len(found) == 1 else self._token(ref))
+    def _ids(self, markets: Sequence[MarketRef]) -> list[Ids]:
+        """Each market's, with the names that fit exactly one market found in one query."""
+        exact = exact_ids(self.con, [m.strip() for m in markets if isinstance(m, str)])
+        out: list[Ids] = []
+        for m in markets:
+            fits = exact.get(m.strip(), []) if isinstance(m, str) else [_ids_of(m)]
+            out.append(fits[0] if len(fits) == 1 else self._one(str(m)))
         return out
 
+    # ---------- asking the macros ----------
+
+    def _at(
+        self, macro: str, key: str, markets: MarketRef | Iterable[MarketRef], times: datetime | str | Iterable[datetime | str],
+        paired: bool, option: str, value: float | None,
+    ) -> duckdb.DuckDBPyRelation:
+        """The macro's rows for these markets and times, each with its market's slug, condition and
+        token. `key` is which of those the macro knows a market by."""
+        asked = self._ids([markets] if isinstance(markets, MarketRef) else list(markets))
+        moments = [_moment(t) for t in ([times] if isinstance(times, datetime | str) else times)]
+        if paired and len(asked) != len(moments):
+            raise LakeError(f"paired needs a time for each market, not {len(moments):,} for {len(asked):,}")
+        # a market without a key is asked for under a name nothing is held for, and its rows say so
+        names = [getattr(ids, key) or f"no {key}: {ids.market_id or ids.token}" for ids in asked]
+        known = [
+            {"place": place, "name": name, "slug": ids.slug or ids.token, "condition": ids.condition, "token": ids.token}
+            for place, (name, ids) in enumerate(dict(zip(names, asked, strict=True)).items())
+        ]
+        n = next(self._asked)  # DuckDB does not join two relations that share a parameter's name
+        return self.con.sql(
+            f"SELECT m.slug, m.condition, m.token, a.* EXCLUDE ({key}) "
+            f"FROM {macro}($names_{n}, $times_{n}, {option} := ${option}_{n}, paired := {paired}) a "
+            f"JOIN (SELECT unnest($known_{n}::STRUCT(place INTEGER, name VARCHAR, slug VARCHAR, condition VARCHAR, "
+            f"token VARCHAR)[], recursive := true)) m ON m.name = a.{key} "
+            "ORDER BY m.place, a.asked_at",
+            params={f"names_{n}": names, f"times_{n}": moments, f"{option}_{n}": value, f"known_{n}": known},
+        )
+
     def _asof(self, tokens: Sequence[str | None], at: datetime | str, max_age: timedelta | float | None) -> list[Price]:
-        moment = instant(at) if isinstance(at, str) else aware(at)
+        moment = _moment(at)
         rows = self.con.execute(
             "SELECT token, price, ts, bucket_s, known_at, age_s, status FROM prices_asof(?, ?, max_age_s := ?)",
             [list(tokens), moment, _seconds(max_age)],
         ).fetchall()
         return [Price(token, moment, price, ts, bucket, known, age, status) for token, price, ts, bucket, known, age, status in rows]
+
+
+def _ids_of(market: FoundMarket | LatestMarket) -> Ids:
+    return Ids(market.slug, market.condition, market.token, market.market_id)
+
+
+def _moment(at: datetime | str) -> datetime:
+    return instant(at) if isinstance(at, str) else aware(at)
 
 
 def _seconds(age: timedelta | float | None) -> float | None:

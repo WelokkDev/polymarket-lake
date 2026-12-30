@@ -88,7 +88,27 @@ In SQL:
 | `markets` | every listing of every market |
 | `coverage`, `price_coverage` | which days are held for each market |
 | `price_asof(token, time)`, `prices_asof(tokens, time)`, `prices_at(tokens, times)` | prices at a time, or several |
-| `traded_before(conditions, times)` | what was traded in the 24 hours before each time |
+| `traded_before(conditions, times, hours := 24)` | what was traded in the hours before each time |
+
+### Building your own table
+
+`prices_at` and `traded_before` take many markets and times. Joined, they give one row per market and time:
+
+```python
+markets = lake.find("ceasefire", limit=None)
+times = [f"2026-11-{day} 12:00 Europe/London" for day in (24, 25, 26, 27)]
+
+prices = lake.prices_at(markets, times)                    # price, age_s, status, bucket_s, ...
+traded = lake.traded_before(markets, times, hours=48)      # trades, shares, usd, unbalanced
+table = prices.join(traded, "slug, condition, token, asked_at", how="left")
+table.fetchall()                                           # or .df() with pandas, .pl() with Polars and PyArrow
+```
+
+What was traded is empty unless all of those hours are held, so 0 means nothing was traded. If each market
+has its own time, give two lists of the same length and `paired=True`.
+
+**`find` has hindsight:** it knows which markets went on to be traded, or have closed. To study the past,
+choose markets by what was known then, such as `shares` in this table.
 
 ## How data is stored
 

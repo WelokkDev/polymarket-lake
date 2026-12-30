@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import duckdb
 import pytest
 
 import polymarket_lake
@@ -66,6 +67,14 @@ def test_a_price_is_the_newest_known_at_the_instant(lake: Lake) -> None:
 def test_early_in_a_day_the_price_is_the_day_befores_last(lake: Lake) -> None:
     p = lake.price_asof("will-1-happen", at(DAY + 30))
     assert (p.ts, p.known_at, p.age_s, p.status) == (DAY - 60, at(DAY), 30, "ok")
+
+
+def test_prices_at_many_moments_agree_with_each_asked_alone(lake: Lake) -> None:
+    moments = [at(DAY + s) for s in (-90 * DAY_S, -40 * DAY_S + 7, -DAY_S, 30, 34_170, DAY_S - 1, 2 * DAY_S)]
+    found = lake.sql("SELECT token, asked_at, price, known_at, age_s, status FROM prices_at(['101', '201'], ?)", [moments]).fetchall()
+    alone = [p for moment in moments for p in lake.prices(["101", "201"], moment)]
+    assert sorted(found) == sorted((p.token, p.at, p.price, p.known_at, p.age_s, p.status) for p in alone)
+    assert {p.status for p in alone} >= {"ok", "not_covered"} and len({p.bucket_s for p in alone}) > 2
 
 
 def test_a_time_must_name_its_zone(lake: Lake) -> None:
@@ -154,6 +163,95 @@ def test_many_prices_come_back_in_the_order_asked_with_what_is_missing_empty(lak
         ("301", None, "not_covered"), ("201", Decimal("0.25"), "ok"), ("101", Decimal("0.25"), "ok"),
     ]
     assert [p.status for p in lake.prices(["will-1-happen"], at(NOON))] == ["not_covered"]
+
+
+MOMENTS = [at(DAY + s) for s in (-90 * DAY_S, -40 * DAY_S + 7, 30, 34_170, 2 * DAY_S)]
+
+
+def test_many_markets_at_many_times_agree_with_each_asked_alone(lake: Lake) -> None:
+    refs = ["will-2-happen", "https://polymarket.com/event/event-1/will-1-happen", "0xc3"]
+    found = lake.prices_at(refs, MOMENTS)
+    assert found.columns == [
+        "slug", "condition", "token", "asked_at", "price", "ts", "bucket_s", "known_at", "age_s", "status",
+    ]
+    alone = [lake.prices([ref], moment)[0] for ref in refs for moment in MOMENTS]
+    named = {"101": ("will-1-happen", "0xc1"), "201": ("will-2-happen", "0xc2"), "301": ("will-3-happen", "0xc3")}
+    assert found.fetchall() == [  # in the order asked, and with a row for what is not held
+        (*named[str(p.token)], p.token, p.at, p.price, p.ts, p.bucket_s, p.known_at, p.age_s, p.status) for p in alone
+    ]
+    assert {p.status for p in alone} >= {"ok", "not_covered"} and len({p.bucket_s for p in alone}) > 2
+
+
+def test_markets_can_be_what_find_gave_and_are_answered_once(lake: Lake) -> None:
+    listed = lake.find("happen")
+    by_name = lake.prices_at([str(m.slug) for m in listed], MOMENTS).fetchall()
+    assert len(by_name) == 3 * len(MOMENTS)
+    assert lake.prices_at(listed, MOMENTS).fetchall() == by_name
+    assert lake.prices_at([*listed, "1001", "will-1-happen", lake.market("101")], [*MOMENTS, *MOMENTS]).fetchall() == by_name
+    assert lake.prices_at("101", MOMENTS[2]).fetchall() == lake.prices_at(["101"], [MOMENTS[2]]).fetchall()
+    assert lake.prices_at([], MOMENTS).fetchall() == lake.prices_at(listed, []).fetchall() == []
+
+
+def test_paired_asks_for_each_market_only_at_its_own_time(lake: Lake) -> None:
+    refs, times = ["will-2-happen", "will-1-happen", "will-2-happen"], [MOMENTS[3], MOMENTS[2], MOMENTS[1]]
+    found = lake.prices_at(refs, times, paired=True).fetchall()
+    assert [(slug, moment) for slug, _, _, moment, *_ in found] == [
+        ("will-2-happen", MOMENTS[1]), ("will-2-happen", MOMENTS[3]), ("will-1-happen", MOMENTS[2]),
+    ]
+    assert set(found) < set(lake.prices_at(refs, times).fetchall())
+    with pytest.raises(LakeError, match="a time for each market, not 2 for 3"):
+        lake.prices_at(refs, times[:2], paired=True)
+
+
+def test_paired_lists_of_different_lengths_are_refused_in_sql(lake: Lake) -> None:
+    for macro in ("prices_at", "traded_before"):
+        for names, moments in ((["101", "201"], MOMENTS[:1]), (["101"], MOMENTS[:2])):
+            with pytest.raises(duckdb.Error, match="a time for each market"):
+                lake.sql(f"FROM {macro}(?, ?, paired := true)", [names, moments]).fetchall()
+
+
+def test_the_times_of_many_prices_must_name_their_zone(lake: Lake) -> None:
+    (row,) = lake.prices_at(["will-1-happen"], [f"{YESTERDAY} 09:30 UTC"]).fetchall()
+    assert row[3] == at(DAY + 9 * 3600 + 30 * 60)
+    for naive in (f"{YESTERDAY} 09:30", datetime(2030, 3, 19, 9, 30)):
+        with pytest.raises(TimeRefused, match="names no zone"):
+            lake.prices_at(["will-1-happen"], [MOMENTS[0], naive])
+        with pytest.raises(TimeRefused, match="names no zone"):
+            lake.traded_before(["will-1-happen"], [MOMENTS[0], naive])
+
+
+def test_max_age_makes_older_prices_stale_at_every_time(lake: Lake) -> None:
+    def statuses(max_age: timedelta | float | None) -> list[str]:
+        times = [at(DAY + 3600), at(DAY + 3600 + 45)]
+        return [row[-1] for row in lake.prices_at("will-1-happen", times, max_age=max_age).fetchall()]
+
+    assert statuses(None) == ["ok", "ok"]
+    assert statuses(30) == statuses(timedelta(seconds=30)) == ["ok", "stale"]
+
+
+def test_each_market_not_deployed_yet_has_its_own_empty_rows(world: World) -> None:
+    waiting = [market(n, conditionId="", clobTokenIds=None) for n in (2, 3)]
+    world.poly.open = [event(1, market(1)), event(2, *waiting)]
+    with opened(world) as lake:
+        refs, t, later = ["will-2-happen", "will-1-happen", "will-3-happen"], at(DAY + 3600), at(DAY + 7200)
+        empty = (None,) * 5
+        assert [r for r in lake.prices_at(refs, [t, later]).fetchall() if r[0] != "will-1-happen"] == [
+            (slug, None, None, moment, *empty, "not_covered") for slug in (refs[0], refs[2]) for moment in (t, later)
+        ]
+        found = lake.prices_at(refs, [t, t, later], paired=True).fetchall()
+        assert [(r[0], r[3]) for r in found] == [("will-2-happen", t), ("will-1-happen", t), ("will-3-happen", later)]
+        assert lake.traded_before(["will-3-happen"], [t]).fetchall() == [("will-3-happen", None, None, t, *empty[:4])]
+
+
+def test_a_token_the_catalog_does_not_list_is_known_by_its_prices(world: World) -> None:
+    with opened(world) as lake:
+        lake.con.execute("CREATE OR REPLACE VIEW markets_latest AS SELECT * FROM markets")  # silver holds no catalog yet
+        assert lake.find("happen") == []
+        (row,) = lake.prices_at("101", at(DAY + 3600)).fetchall()
+        assert row[:5] == ("101", "0xc1", "101", at(DAY + 3600), Decimal("0.25"))
+        assert lake.price_asof("101", at(DAY + 3600)).status == "ok"
+        with pytest.raises(NotFound):
+            lake.prices_at("102", at(DAY + 3600))
 
 
 def test_a_market_not_deployed_yet_has_no_price_and_does_not_stop_the_others(world: World) -> None:
@@ -340,7 +438,9 @@ def test_reading_a_listing_from_bronze_leaves_nothing_of_silvers_on_the_connecti
     with opened(world) as lake:
         assert lake.sql("SELECT count(*) FROM listed").fetchall() != [(0,)]
         made = "SELECT DISTINCT function_name FROM duckdb_functions() WHERE NOT internal ORDER BY ALL"
-        assert lake.sql(made).fetchall() == [("price_asof",), ("prices_asof",), ("prices_at",), ("traded_before",), ("usd_of",)]
+        assert [name for (name,) in lake.sql(made).fetchall()] == [
+            "asked_for", "price_asof", "prices_asof", "prices_at", "traded_before", "usd_of",
+        ]
         assert lake.sql("SELECT table_name FROM duckdb_tables() WHERE NOT internal").fetchall() == [("listed",)]
         assert lake.sql("SELECT view_name FROM duckdb_views() WHERE temporary AND NOT internal").fetchall() == []
 

@@ -1,4 +1,4 @@
--- Loaded by connect(), after the views `prices` (every resolution) and `price_coverage`.
+-- Loaded by connect(), after the views `prices` (every resolution) and `price_coverage`, and asked.sql.
 --
 -- prices_at(tokens, moments): the price of each token known at each of `moments`, a list of
 -- TIMESTAMPTZ. One row per token and moment:
@@ -14,16 +14,16 @@
 --                 not_covered  the day of the moment is not held for this token: everything is NULL
 --
 -- max_age_s := N makes a price stale when it is more than N seconds old instead.
+-- paired := true asks for each token only at the moment in the same place in its list.
 --
 -- The newest point at a moment is in the latest of the token's days with prices, up to the day of
 -- the moment, or in the one before: early in a day, the last bucket of the day before is newer than
 -- any of the day's own.
 
-CREATE OR REPLACE MACRO prices_at(tokens, moments, max_age_s := NULL) AS TABLE
+CREATE OR REPLACE MACRO prices_at(tokens, moments, max_age_s := NULL, paired := false) AS TABLE
 WITH asked AS (
-    SELECT token, asked_at, epoch_ms(asked_at) AS asked_ms, timezone('UTC', asked_at)::DATE AS day
-    FROM (SELECT DISTINCT unnest(tokens::VARCHAR[]) AS token)
-    CROSS JOIN (SELECT DISTINCT unnest(moments::TIMESTAMPTZ[]) AS asked_at)
+    SELECT name AS token, asked_at, epoch_ms(asked_at) AS asked_ms, timezone('UTC', asked_at)::DATE AS day
+    FROM asked_for(tokens, moments, paired)
 ), held AS (
     SELECT market AS token, day, rows, bucket_s
     FROM price_coverage
