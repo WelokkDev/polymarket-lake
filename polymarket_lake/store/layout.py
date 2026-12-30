@@ -26,6 +26,10 @@ def staging_dir(root: Path, layer: str) -> Path:
     return root / ".staging" / layer
 
 
+def followed_path(root: Path) -> Path:
+    return root / "followed.json"
+
+
 def landing_dir(root: Path) -> Path:
     return root / "landing"
 

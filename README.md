@@ -34,6 +34,19 @@ missing. Older days come at 5 minutes (up to 60 days back), 30 minutes (90) or 1
 Trades are off until you set `fills = true` in the settings. The first pull then goes back up to 3 years,
 which can take hours. You can stop it: the next one goes on from there.
 
+### Getting just one thing
+
+```sh
+uv run pmlake pull --tag box-office --from 2026-10-12 --to 2026-10-25
+uv run pmlake pull <market>        # or an event: a slug, a link or a whole id
+```
+
+This needs no settings, and later pulls don't keep it up to date. To follow a tag from a given day on, set
+`from` in the settings instead.
+
+With days (UTC), you get every market open on any of them, including those closed since. A tag alone gives
+the markets open now, back to their start. `--fills` adds every trade.
+
 ## Reading the lake
 
 ```sh

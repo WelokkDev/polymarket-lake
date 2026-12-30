@@ -1,6 +1,7 @@
 """pmlake: save Polymarket data as Parquet.
 
-    pull      catalog snapshot, then every day of prices and fills not held yet; builds and cleans
+    pull      get all that is missing of what the settings watch; or, given a market, a --tag or
+              days, get just that, once
     build     move finished landing files into bronze, update the manifest and silver, then clean
     verify    check every bronze and silver file against its recorded hashes, and the manifest
               and silver against bronze
@@ -36,7 +37,8 @@ import duckdb
 
 from polymarket_lake import config
 from polymarket_lake.config import Config
-from polymarket_lake.errors import LakeError
+from polymarket_lake.errors import LakeError, PullRefused
+from polymarket_lake.plan import Once
 from polymarket_lake.pull import Puller
 from polymarket_lake.query import commands
 from polymarket_lake.query.lake import Lake
@@ -127,11 +129,21 @@ def _cleaned(cfg: Config, *, dry_run: bool = False) -> Report:
     return Report({"dry_run": dry_run, "landing": landing}, lines)
 
 
+def _once(args: argparse.Namespace) -> Once | None:
+    if args.markets or args.tag or args.first or args.last:
+        return Once(tuple(args.markets), tuple(args.tag), args.first, args.last, args.min_volume, args.fills)
+    if args.fills or args.min_volume is not None:
+        raise PullRefused("--fills and --min-volume go with a market, a --tag or days; the settings have their own")
+    return None
+
+
 def _cmd_pull(cfg: Config, args: argparse.Namespace) -> Report:
+    once = _once(args)
     client = Client()
     try:
         with lock(cfg.root):
-            r = Puller(cfg, client, clock=_clock, log=_say).run(fresh_catalog=args.fresh_catalog, repull_day=args.repull_day)
+            puller = Puller(cfg, client, once=once, clock=_clock, log=_say)
+            r = puller.run(fresh_catalog=args.fresh_catalog, repull_day=args.repull_day)
             layer = _silvered(cfg)
             tidy = _cleaned(cfg)
     finally:
@@ -145,7 +157,7 @@ def _cmd_pull(cfg: Config, args: argparse.Namespace) -> Report:
         "cleaned": tidy.payload["landing"], **layer.payload,
     }
     out.lines.append(
-        f"{r.markets} markets watched; {s.requests:,} requests ({s.retries} retried), {_size(s.wire_bytes)} received, "
+        f"{r.markets:,} market{'' if r.markets == 1 else 's'}; {s.requests:,} requests ({s.retries} retried), {_size(s.wire_bytes)} received, "
         f"{_size(sum(r.landing_bytes.values()))} landing, {_size(sum(b.bytes for b in r.built))} bronze, {r.seconds:,.0f} s"
     )
     out.lines.extend(layer.lines)
@@ -278,6 +290,14 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--config", type=Path, default=None, help="settings file")
         c.add_argument("--json", action="store_true", help="print JSON")
     day: dict[str, Any] = {"type": date.fromisoformat, "metavar": "YYYY-MM-DD"}
+    cmd["pull"].add_argument("markets", nargs="*", metavar="market", help="just these: a slug, a link, or a whole id; or an event")
+    cmd["pull"].add_argument("--tag", action="append", default=[], help="just the markets under this tag")
+    cmd["pull"].add_argument("--from", dest="first", **day, default=None, help="just this UTC day and those after it")
+    cmd["pull"].add_argument("--to", dest="last", **day, default=None, help="the last of them (default: yesterday)")
+    cmd["pull"].add_argument("--fills", action="store_true", help="every trade too")
+    cmd["pull"].add_argument(
+        "--min-volume", type=float, default=None, metavar="SHARES", help="leave out markets that traded less than this in all",
+    )
     cmd["pull"].add_argument("--fresh-catalog", action="store_true", help="take another snapshot even if today's is held")
     cmd["pull"].add_argument("--repull-day", **day, default=None, help="ask again for a UTC day already held")
     cmd["clean"].add_argument("--dry-run", action="store_true", help="say what would be deleted, and why")
@@ -312,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"REFUSED: {e}", file=sys.stderr)
         return REFUSED
     except KeyboardInterrupt:
-        print("stopped; run pull again to continue", file=sys.stderr)
+        print("stopped; run the same command again to continue", file=sys.stderr)
         return PROBLEM
     print(json.dumps(report.payload, indent=2, default=commands.jsonable) if args.json else "\n".join(report.lines))
     return OK if report.ok else PROBLEM

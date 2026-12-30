@@ -10,6 +10,8 @@ from polymarket_lake.store import layout, parts
 from polymarket_lake.store.files import read_json, write_json
 from polymarket_lake.units import Unit, unit_from_json
 
+UNREADABLE = (OSError, ValueError, KeyError, TypeError)  # what reading a damaged sidecar raises
+
 
 @dataclass(frozen=True, slots=True)
 class Stored:
@@ -65,15 +67,6 @@ def pick(held: dict[str, list[Stored]], chosen: dict[str, int]) -> dict[str, Sto
 
 def selected(root: Path, stream: str, start: str) -> dict[str, Stored]:
     return pick(versions(root, stream, start), overrides(root, stream, start))
-
-
-def newest(root: Path, stream: str, prefix: str, *, start: str | None = None) -> Stored | None:
-    """The selected unit that arrived last of those whose id begins with `prefix`, on `start` if given."""
-    for day in [start] if start is not None else reversed(layout.starts(root, stream)):
-        found = [s for uid, s in selected(root, stream, day).items() if uid.startswith(prefix)]
-        if found:
-            return max(found, key=lambda s: s.recv_ms)
-    return None
 
 
 def select(root: Path, unit_id: str, start: str, part: int) -> Stored:

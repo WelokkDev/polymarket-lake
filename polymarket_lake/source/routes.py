@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date
 from typing import Any, cast
 
 from polymarket_lake.source import catalog
@@ -13,6 +13,7 @@ from polymarket_lake.source.client import Params
 from polymarket_lake.units import TIER_BY_STREAM, Unit
 
 EVENTS_URL = "https://gamma-api.polymarket.com/events/keyset"
+MARKETS_URL = "https://gamma-api.polymarket.com/markets/keyset"
 PRICES_URL = "https://data-api.polymarket.com/v2/prices-history"
 TRADES_URL = "https://data-api.polymarket.com/v2/trades"
 STATUS_URL = "https://data-api.polymarket.com/v2/status"
@@ -34,7 +35,7 @@ def open_events(tag: str) -> Request:
     return _events((("tag_slug", tag), ("closed", "false"), ("limit", str(PAGE)), *_VERSIONS))
 
 
-def closed_events(tag: str, since: datetime) -> Request:
+def closed_events(tag: str, since: date) -> Request:
     """Newest first, until a page reaches back past `since`."""
     return _events(
         (
@@ -43,6 +44,19 @@ def closed_events(tag: str, since: datetime) -> Request:
         ),
         since,
     )
+
+
+def event(slug: str) -> Request:
+    """One event, open or closed, with all its markets."""
+    return _events((("slug", slug), ("limit", str(PAGE)), *_VERSIONS))
+
+
+def market(name: str, *, closed: bool) -> Request:
+    """The market with this slug, condition, token or Gamma id. Open and closed ones have to be asked for apart."""
+    number = "id" if len(name) < 20 else "clob_token_ids"  # an id has about 7 digits, a token about 77
+    key = "condition_ids" if name.startswith("0x") else number if name.isdigit() else "slug"
+    params = ((key, name), ("closed", "true" if closed else "false"), ("limit", str(PAGE)), *_VERSIONS)
+    return Request(MARKETS_URL, params, lambda _: None)
 
 
 def prices(unit: Unit) -> Request:
@@ -77,15 +91,15 @@ def _by_cursor(params: Params) -> Callable[[str], Params | None]:
     return following
 
 
-def _events(params: Params, since: datetime | None = None) -> Request:
+def _events(params: Params, since: date | None = None) -> Request:
     def following(text: str) -> Params | None:
         page = _page(text)
         listing, cursor = page["events"], page.get("next_cursor")
         if not cursor or not listing:
             return None
         if since is not None:
-            times = [t for e in listing if (t := catalog.parse_time(e.get("closedTime"))) is not None]
-            if times and min(times) < since:
+            days = [d for e in listing if (d := catalog.parse_day(e.get("closedTime"))) is not None]
+            if days and min(days) < since:
                 return None
         return (*params, ("after_cursor", str(cursor)))
 

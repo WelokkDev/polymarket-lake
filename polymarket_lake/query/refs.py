@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import duckdb
 
@@ -29,16 +29,25 @@ class Ids(NamedTuple):
     market_id: str | None
 
 
+def of_link(name: str) -> tuple[Literal["market", "event"], str] | None:
+    """What a polymarket.com link names, by its slug; None if `name` is not one."""
+    link = _LINK.search(name)
+    if link is None:
+        return None
+    kind, first, second = link.groups()
+    return ("market", second or first) if kind.lower() == "market" or second else ("event", first)
+
+
 def resolve(con: duckdb.DuckDBPyConnection, ref: str) -> LatestMarket:
     """The one market `ref` names, from markets_latest. Exact names come before prefixes: a market
     whose slug is `ref` is chosen even if `ref` also starts another market's id."""
     name = ref.strip()
-    link = _LINK.search(name)
+    link = of_link(name)
     if link:
-        kind, first, second = link.groups()
-        if kind.lower() == "market" or second:
-            return _one(ref, _where(con, "m.slug = $1", second or first))
-        return _one(ref, _where(con, "m.event_slug = $1", first), " in that event; link to one of them")
+        kind, slug = link
+        if kind == "market":
+            return _one(ref, _where(con, "m.slug = $1", slug))
+        return _one(ref, _where(con, "m.event_slug = $1", slug), " in that event; link to one of them")
     if not name:
         raise NotFound("no market named")
     for where, why in (

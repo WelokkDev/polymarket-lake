@@ -8,6 +8,7 @@ from pathlib import Path
 import duckdb
 
 from polymarket_lake.config import Config, Watch
+from polymarket_lake.plan import Once
 from polymarket_lake.pull import Puller, PullResult
 from polymarket_lake.store import clean, held, layout
 from polymarket_lake.store.landing import LandingReader
@@ -28,9 +29,11 @@ class World:
         self.cfg = Config(root, 7, (Watch("g", ("geo",), True, 1000.0),), None)
         self.root = root
 
-    def pull(self, *, repull_day: date | None = None, fresh_catalog: bool = False) -> PullResult:
-        client = self.poly.client()
-        return Puller(self.cfg, client, clock=self.clock).run(repull_day=repull_day, fresh_catalog=fresh_catalog)
+    def pull(
+        self, *, repull_day: date | None = None, fresh_catalog: bool = False, once: Once | None = None
+    ) -> PullResult:
+        puller = Puller(self.cfg, self.poly.client(), once=once, clock=self.clock)
+        return puller.run(repull_day=repull_day, fresh_catalog=fresh_catalog)
 
     def repull(self) -> PullResult:
         """Ask again for yesterday's 1-minute prices, a minute later, and get another answer."""

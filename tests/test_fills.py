@@ -120,7 +120,7 @@ def test_only_the_days_missing_are_stored(world: World) -> None:
         have = plan.held(world.root)
         have.fills["101"] -= {TODAY - timedelta(days=4), TODAY - timedelta(days=2)}
         listed = Market("0xc1", "101", "?", False, BORN, None, 0.0, 0.0)
-        [found] = plan.wanted_walks([listed], have, NOON)
+        [found] = plan.wanted_walks([plan.Ask(listed)], have, NOON)
         assert start == BORN.isoformat()
         assert found.runs == ((TODAY - timedelta(days=2),) * 2, (TODAY - timedelta(days=4),) * 2)
         cutter = walk.Cutter(found)
@@ -591,7 +591,7 @@ def test_fills_are_wanted_from_the_first_day_still_kept_to_the_last() -> None:
     def runs(have: set[date], **over: object) -> tuple[tuple[date, date], ...]:
         base: dict[str, object] = {"closed": False, "created": BORN, "closed_on": None}
         m = Market(condition="c", token="1", question="?", volume_24h=0.0, volume_1w=0.0, **(base | over))  # type: ignore[arg-type]
-        found = plan.wanted_walks([m], plan.Held({}, {"1": have}), NOON)
+        found = plan.wanted_walks([plan.Ask(m)], plan.Held({}, {"1": have}), NOON)
         return found[0].runs if found else ()
 
     last = TODAY - ONE_DAY

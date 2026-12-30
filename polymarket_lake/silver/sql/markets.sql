@@ -100,8 +100,10 @@ SELECT
     price_of(m.bestAsk, 'bestAsk') AS best_ask,
     price_of(m.lastTradePrice, 'lastTradePrice') AS last_trade_price,
     price_of(m.spread, 'spread') AS spread,
+    -- rounded: markets settled before about March 2023 have up to 40 decimals, more than any DECIMAL holds
     list_transform(
-        list_of(m.outcomePrices, 'outcomePrices'), lambda p: price_of(p, 'outcomePrices')
+        list_of(m.outcomePrices, 'outcomePrices'),
+        lambda p: must(p, try_cast(p AS DECIMAL(12, 10)), 'outcomePrices')
     ) AS outcome_prices,
     price_of(m.orderPriceMinTickSize, 'orderPriceMinTickSize') AS tick_size,
     size_of(m.orderMinSize, 'orderMinSize') AS min_size,

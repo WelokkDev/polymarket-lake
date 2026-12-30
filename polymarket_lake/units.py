@@ -33,6 +33,9 @@ FILLS_RETENTION_DAYS = 3 * 365
 # what a fill says about its wallet's owner: taken out before an answer is written anywhere
 PERSONAL = ("name", "pseudonym", "bio", "profile_image", "profile_image_optimized")
 CATALOG = "catalog"
+# why a unit was asked for, when it was not to follow a market from the day it trades enough
+FROM_A_DAY = "from"  # a watch with a `from` day wanted it
+ONCE = "once"  # a pull of given markets, tags or days did
 STREAMS = (CATALOG, *TIER_BY_STREAM, FILLS)
 
 
@@ -45,6 +48,8 @@ class Unit:
     condition: str | None = None
     start_s: int | None = None
     end_s: int | None = None
+    asked: str | None = None  # FROM_A_DAY or ONCE: holding it is no reason to follow the market
+    since: str | None = None  # of a listing of closed markets: the UTC day it goes back to
 
     @property
     def place(self) -> tuple[str, str]:
@@ -76,27 +81,35 @@ def unit_from_json(raw: object) -> Unit:
             raise ValueError(f"unit field {key!r} is not an integer: {v!r}")
         return v
 
+    since = text("since")
+    if since is not None:
+        date.fromisoformat(since)
     uid, stream, start = text("id"), text("stream"), text("start")
     if uid is None or stream is None or start is None:
         raise ValueError("unit has no id, stream or start")
     date.fromisoformat(start)
     if stream not in STREAMS:
         raise ValueError(f"unknown stream {stream!r}")
-    return Unit(uid, stream, start, text("token"), text("condition"), whole("start_s"), whole("end_s"))
+    window = whole("start_s"), whole("end_s")
+    return Unit(uid, stream, start, text("token"), text("condition"), *window, text("asked"), since)
 
 
-def price_unit(tier: Tier, token: str, condition: str, first: date, last: date) -> Unit:
+def price_unit(
+    tier: Tier, token: str, condition: str, first: date, last: date, asked: str | None = None
+) -> Unit:
     start_s, end_s = midnight(first), midnight(last + ONE_DAY)
     return Unit(
-        f"{tier.stream}/{token}/{start_s}-{end_s}", tier.stream, first.isoformat(), token, condition, start_s, end_s
+        f"{tier.stream}/{token}/{start_s}-{end_s}", tier.stream, first.isoformat(), token, condition, start_s, end_s,
+        asked,
     )
 
 
-def fill_unit(token: str, condition: str, start_s: int, end_s: int) -> Unit:
+def fill_unit(token: str, condition: str, start_s: int, end_s: int, asked: str | None = None) -> Unit:
     """Both outcomes' fills, though `token` is the first's: with `condition` it names the market, as
     in a price unit."""
     return Unit(
-        f"{FILLS}/{condition}/{start_s}-{end_s}", FILLS, day_of(start_s).isoformat(), token, condition, start_s, end_s
+        f"{FILLS}/{condition}/{start_s}-{end_s}", FILLS, day_of(start_s).isoformat(), token, condition, start_s, end_s,
+        asked,
     )
 
 
@@ -104,6 +117,11 @@ def catalog_prefix(kind: str, tag: str) -> str:
     return f"{CATALOG}/{kind}/{tag}/"
 
 
-def catalog_unit(kind: str, tag: str, at_s: float) -> Unit:
+def catalog_unit(kind: str, tag: str, at_s: float, *, since: date | None = None, asked: str | None = None) -> Unit:
+    """A listing: of a tag's open or closed events, or, if `kind` is event, of the one event whose
+    slug stands in for the tag."""
     at = utc(at_s)
-    return Unit(f"{catalog_prefix(kind, tag)}{at:%Y%m%dT%H%M%SZ}", CATALOG, at.date().isoformat())
+    return Unit(
+        f"{catalog_prefix(kind, tag)}{at:%Y%m%dT%H%M%SZ}", CATALOG, at.date().isoformat(), asked=asked,
+        since=None if since is None else since.isoformat(),
+    )

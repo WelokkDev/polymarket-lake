@@ -10,9 +10,10 @@ from pathlib import Path
 from polymarket_lake import plan
 from polymarket_lake.silver import verify
 from polymarket_lake.silver.verify import TableStatus
-from polymarket_lake.store import layout, manifest
+from polymarket_lake.store import followed, layout, manifest
+from polymarket_lake.store.held import UNREADABLE, selected
 from polymarket_lake.times import ONE_DAY, Clock, midnight, utc
-from polymarket_lake.units import STREAMS, TIERS
+from polymarket_lake.units import ONCE, STREAMS, TIERS
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,15 +37,14 @@ class Status:
     landing_files: int
     landing_bytes: int
     waiting: int
-    last_minute_day: date | None
+    last_minute_day: date | None  # of the markets the settings watch
     pull_before: datetime | None
 
 
 def status(root: Path, *, clock: Clock = time.time) -> Status:
     files = layout.landing_files(root)
     minute = TIERS[0]
-    days = layout.starts(root, minute.stream)
-    last = date.fromisoformat(days[-1]) if days else None
+    last = max((d for d in (_last_watched(root, minute.stream), _found_held(root)) if d is not None), default=None)
     before = None
     if last is not None and minute.retention_days is not None:
         before = utc(plan.promised_until(minute.retention_days, midnight(last + ONE_DAY)) - plan.MARGIN_S)
@@ -53,6 +53,27 @@ def status(root: Path, *, clock: Clock = time.time) -> Status:
         sum(p.stat().st_size for p in files),
         len(layout.unbuilt(root)), last, before,
     )
+
+
+def _last_watched(root: Path, stream: str) -> date | None:
+    """The newest day held of what the settings watch. A pull of other markets does not count: the
+    days still owed to the watched ones would look safe."""
+    for start in reversed(layout.starts(root, stream)):
+        try:
+            found = selected(root, stream, start)
+        except UNREADABLE:
+            continue
+        if any(s.unit.asked != ONCE for s in found.values()):
+            return date.fromisoformat(start)
+    return None
+
+
+def _found_held(root: Path) -> date | None:
+    """The day the last sync with no 1-minute prices to pull found them all held through."""
+    try:
+        return followed.read(root).through
+    except UNREADABLE:
+        return None
 
 
 def _stream(root: Path, stream: str) -> StreamStatus:

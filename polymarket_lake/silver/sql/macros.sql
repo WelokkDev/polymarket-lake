@@ -1,6 +1,7 @@
 -- Run before every transform. Reading values out of Polymarket's JSON: a value that was sent but
 -- cannot be read as its type, or only by rounding it, stops the day's build with the field and the
--- value. Silver never turns something it was sent into NULL or into a different number.
+-- value. Silver never turns something it was sent into NULL or into a different number, but for
+-- outcome_prices in markets.sql, which are rounded.
 
 CREATE OR REPLACE MACRO must(sent, typed, what) AS
     CASE WHEN sent IS NOT NULL AND typed IS NULL
@@ -23,12 +24,16 @@ CREATE OR REPLACE MACRO flag_of(sent, what) AS must(sent, try_cast(sent AS BOOLE
 CREATE OR REPLACE MACRO list_of(sent, what) AS must(sent, try(from_json(sent, '["VARCHAR"]')), what);
 
 -- Gamma writes one instant as 2026-10-28T20:01:40.279893Z, 2026-10-28 20:01:40.279893+00 or
--- 2026-10-28 20:01:40.279893+00:00:00.
+-- 2026-10-28 20:01:40.279893+00:00:00. Markets from before mid-2023 can have a day, as in
+-- February 1, 2023: that is its midnight.
 CREATE OR REPLACE MACRO instant_of(sent, what) AS must(
     sent,
-    try_strptime(
-        replace(regexp_replace(sent, '(Z|[+]00:00:00|[+]00:00|[+]00)$', '+00:00'), 'T', ' '),
-        ['%Y-%m-%d %H:%M:%S.%f%z', '%Y-%m-%d %H:%M:%S%z']
+    coalesce(
+        try_strptime(
+            replace(regexp_replace(sent, '(Z|[+]00:00:00|[+]00:00|[+]00)$', '+00:00'), 'T', ' '),
+            ['%Y-%m-%d %H:%M:%S.%f%z', '%Y-%m-%d %H:%M:%S%z']
+        ),
+        try_strptime(sent || ' +00:00', '%B %d, %Y %z')
     ),
     what
 );

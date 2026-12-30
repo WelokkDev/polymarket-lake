@@ -15,6 +15,7 @@ work in progress. All times are UTC.
   manifest/<stream>.parquet                            which bronze version counts
   landing/                                             raw logs of each pull, deleted after `keep_days`
   ledger/                                              which logs were built into bronze
+  followed.json                                        markets to keep up to date that one-off pulls got first
   .staging/                                            folders still being written
 ```
 
@@ -51,8 +52,8 @@ Keep the `GROUP BY`: `markets` has a row for every listing a market appears in, 
 repeats prices.
 
 A day is built once it has ended, and again when its bronze or its SQL changes. If a rebuild fails,
-the old day stays and `pmlake verify` names it. A value that cannot be read exactly fails its day,
-and gaps are never filled.
+the old day stays and `pmlake verify` names it. A value that cannot be read exactly fails its day
+(only `outcome_prices` are rounded), and gaps are never filled.
 
 ### prices_1m, prices_5m, prices_30m, prices_12h
 
@@ -118,7 +119,7 @@ One row per market per listing page, as Gamma (Polymarket's catalog API) describ
 | Column | Type | |
 |---|---|---|
 | `listing` | VARCHAR | the bronze unit it came from |
-| `kind`, `tag` | VARCHAR | `open` or `closed`, and the tag listed |
+| `kind`, `tag` | VARCHAR | `open` or `closed`, and the tag listed; or `event`, and its slug |
 | `page` | INTEGER | |
 | `recv_ms`, `available_ms` | BIGINT | when the page arrived |
 | `availability` | VARCHAR | `received` |
@@ -131,11 +132,11 @@ One row per market per listing page, as Gamma (Polymarket's catalog API) describ
 | `token` | VARCHAR | the first outcome's: the one whose prices are pulled |
 | `active`, `closed`, `archived`, `accepting_orders`, `restricted`, `neg_risk` | BOOLEAN | |
 | `neg_risk_market_id` | VARCHAR | |
-| `created_at`, `start_date`, `end_date`, `closed_time`, `uma_end_date`, `updated_at` | TIMESTAMPTZ | |
+| `created_at`, `start_date`, `end_date`, `closed_time`, `uma_end_date`, `updated_at` | TIMESTAMPTZ | midnight if only a day was sent |
 | `volume`, `volume_24h`, `volume_1w`, `volume_1mo`, `volume_1yr` | DOUBLE | in shares, not dollars |
 | `liquidity` | DOUBLE | |
 | `best_bid`, `best_ask`, `last_trade_price`, `spread`, `tick_size` | DECIMAL(12, 10) | |
-| `outcome_prices` | DECIMAL(12, 10)[] | |
+| `outcome_prices` | DECIMAL(12, 10)[] | rounded: Polymarket sent up to 40 decimals until early 2023 |
 | `min_size` | DECIMAL(18, 6) | |
 | `seconds_delay` | INTEGER | |
 | `uma_resolution_status`, `market_version`, `fee_type` | VARCHAR | |

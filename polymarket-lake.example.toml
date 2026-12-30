@@ -19,3 +19,6 @@ fills = false
 # Watch markets that traded at least this many shares in 24 hours. A market
 # stays watched until it closes, and starts with the finest history left.
 min_volume_24h = 1000
+# Hold every market that was open on or after this day (UTC), and nothing older.
+# min_volume_24h then counts all a market ever traded.
+# from = 2026-10-01

@@ -25,6 +25,7 @@ class Market:
     closed_on: date | None
     volume_24h: float
     volume_1w: float
+    volume: float = 0.0  # in all; every volume is in shares
 
 
 @dataclass
@@ -57,6 +58,17 @@ def parse(payloads: Iterable[str]) -> Snapshot:
     return out
 
 
+def event_of(payload: str) -> tuple[str, str] | None:
+    """From an answer about one market: the slug of its event, and its condition. None if there is
+    no such market."""
+    page = cast(dict[str, list[dict[str, object]]], json.loads(payload))
+    for raw in page["markets"]:
+        events = cast(list[dict[str, object]], raw.get("events") or [])
+        if events:
+            return str(events[0]["slug"]), str(raw.get("conditionId") or "")
+    return None
+
+
 def _market(raw: dict[str, object]) -> Market | None:
     condition, ids = raw.get("conditionId"), raw.get("clobTokenIds")
     # Gamma sends an empty condition id until a market is deployed, and markets are keyed by it
@@ -71,7 +83,7 @@ def _market(raw: dict[str, object]) -> Market | None:
     return Market(
         condition, str(tokens[0]), str(raw.get("question") or ""), raw.get("closed") is True,
         parse_day(raw.get("createdAt")), parse_day(raw.get("closedTime")),
-        _number(raw.get("volume24hr")), _number(raw.get("volume1wk")),
+        _number(raw.get("volume24hr")), _number(raw.get("volume1wk")), _number(raw.get("volumeNum")),
     )
 
 

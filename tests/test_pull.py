@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from polymarket_lake import plan
-from polymarket_lake.config import Config
+from polymarket_lake.config import Config, Watch
 from polymarket_lake.errors import PullRefused
 from polymarket_lake.store import held, layout, parts
 from polymarket_lake.store.landing import LandingReader
@@ -111,6 +111,25 @@ def test_a_tag_with_no_markets_is_refused(world: World) -> None:
     world.poly.open = []
     with pytest.raises(PullRefused, match="geo"):
         world.pull()
+
+
+@pytest.mark.parametrize("fails", [True, False])
+def test_a_tag_with_no_list_does_not_stop_the_others(world: World, monkeypatch: pytest.MonkeyPatch, fails: bool) -> None:
+    world.pull()
+    world.clock.now += DAY_S
+    world.cfg = Config(world.root, 7, (*world.cfg.watches, Watch("f", ("films",), True, 0.0)), None)
+    world.poly.only_under = {"1": "geo", "2": "geo"}
+    answer = world.poly.handle
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if fails and request.url.params.get("tag_slug") == "films":
+            return httpx.Response(400, text="no")
+        return answer(request)
+
+    monkeypatch.setattr(world.poly, "handle", handle)
+    r = world.pull()
+    assert r.wanted == {"prices_1m": 2}
+    assert r.failed[-1] == ("no readable closed listing of 'films'; is it a Polymarket tag?" if fails else "tag 'films' lists no markets; is it a Polymarket tag?")
 
 
 def test_nothing_to_watch_is_refused(world: World) -> None:

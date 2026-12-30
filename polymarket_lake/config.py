@@ -5,6 +5,7 @@ import os
 import re
 import tomllib
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 
 from polymarket_lake.errors import ConfigError
@@ -15,16 +16,23 @@ CONFIG_NAME = "polymarket-lake.toml"
 ENV_PATH = "POLYMARKET_LAKE_PATH"
 DEFAULT_KEEP_DAYS = 7
 DEFAULT_MIN_VOLUME = 1000.0
-_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+TAG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
 @dataclass(frozen=True, slots=True)
 class Watch:
+    """What to hold of the markets under some tags. Without days: each market from the day it is seen
+    to trade enough until it closes, back to its start. With them: those days, of every market open on
+    any of them, that traded enough in all: its volume on a day long gone is not known."""
+
     name: str
     tags: tuple[str, ...]
     prices: bool
     min_volume_24h: float
     fills: bool = False
+    first: date | None = None
+    last: date | None = None
+    once: bool = False  # from a command, not the settings; without days, it takes the markets open now
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,10 +41,6 @@ class Config:
     keep_days: int | None  # None: forever
     watches: tuple[Watch, ...]
     source: Path | None
-
-    @property
-    def tags(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(t for w in self.watches for t in w.tags))
 
 
 def config_path() -> Path:
@@ -110,20 +114,23 @@ def _watches(value: object, source: Path) -> tuple[Watch, ...]:
         table = _table(raw, where)
         if "live" in table:
             raise ConfigError(f"{where}: live is not built yet")
-        _known(table, {"tags", "prices", "fills", "min_volume_24h"}, where)
+        _known(table, {"tags", "prices", "fills", "min_volume_24h", "from"}, where)
         tags = table.get("tags")
         if not is_list(tags) or not tags:
             raise ConfigError(f"{where}: tags must be a non-empty list of tag slugs")
         slugs: list[str] = []
         for t in tags:
-            if not isinstance(t, str) or not _SLUG.match(t):
+            if not isinstance(t, str) or not TAG.match(t):
                 raise ConfigError(f"{where}: {t!r} is not a tag slug")
             slugs.append(t)
         prices, fills = _flag(table, "prices", True, where), _flag(table, "fills", False, where)
         volume = table.get("min_volume_24h", DEFAULT_MIN_VOLUME)
         if not is_number(volume) or not math.isfinite(volume) or volume < 0:
             raise ConfigError(f"{where}: min_volume_24h must be a number, 0 or more")
-        out.append(Watch(name, tuple(slugs), prices, float(volume), fills))
+        first = table.get("from")
+        if first is not None and (not isinstance(first, date) or isinstance(first, datetime)):
+            raise ConfigError(f"{where}: from must be a day without quotes, as in from = 2026-10-01")
+        out.append(Watch(name, tuple(slugs), prices, float(volume), fills, first))
     return tuple(out)
 
 

@@ -156,6 +156,32 @@ def test_markets_are_typed_as_sent(world: World) -> None:
     assert set(per_market(world.root, "markets", TODAY)) == {one["market_id"], two["market_id"]}
 
 
+def test_a_day_without_a_time_is_its_midnight(world: World) -> None:
+    world.poly.open = [event(1, market(1, umaEndDate="February 1, 2023"))]
+    pull(world)
+    world.clock.now = TOMORROW
+    assert built(silver.build(world.root, clock=world.clock)) == {"markets": [TODAY]}
+    (one,) = rows(world.root, "markets", TODAY, "kind = 'open'")
+    assert one["uma_end_date"] == datetime(2023, 2, 1, tzinfo=UTC)
+
+
+def test_outcome_prices_are_rounded_and_other_prices_are_not(world: World) -> None:
+    long = '["0.0000006790604019750458485477134798103502", "0.9999993209395980249541514522865202"]'
+    world.poly.open = [event(1, market(1, outcomePrices=long))]
+    pull(world)
+    world.clock.now = TOMORROW
+    assert built(silver.build(world.root, clock=world.clock)) == {"markets": [TODAY]}
+    (one,) = rows(world.root, "markets", TODAY, "kind = 'open'")
+    assert one["outcome_prices"] == [Decimal("0.0000006791"), Decimal("0.9999993209")]
+    world.poly.open = [event(1, market(1, outcomePrices='["soon", "0.5"]')), event(2, market(2, bestBid="0.00000067906"))]
+    for wrong, why in (("1", "cannot read outcomePrices: soon"), ("2", "cannot read bestBid without rounding it")):
+        world.poly.only_under = {"1": "geo" if wrong == "1" else "x", "2": "geo" if wrong == "2" else "x"}
+        world.pull(fresh_catalog=True)
+        day = day_of(world.clock.now).isoformat()
+        world.clock.now += DAY_S
+        assert why in failed(silver.build(world.root, clock=world.clock))["markets"][day]
+
+
 def test_every_markets_column_is_read_from_its_own_field(world: World) -> None:
     gamma = ("active", "closed", "archived", "acceptingOrders", "restricted", "negRisk")
     flags = ("active", "closed", "archived", "accepting_orders", "restricted", "neg_risk")

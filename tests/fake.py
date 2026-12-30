@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import cast
 
 import httpx
 
@@ -58,6 +59,7 @@ class FakePolymarket:
     clock: Clock
     open: list[dict[str, object]] = field(default_factory=lambda: list[dict[str, object]]())
     closed: list[dict[str, object]] = field(default_factory=lambda: list[dict[str, object]]())
+    only_under: dict[str, str] = field(default_factory=lambda: dict[str, str]())  # event id -> its one tag
     page: int = 100
     price: float = 0.25
     point_limit: int = 10_000
@@ -84,6 +86,8 @@ class FakePolymarket:
         q = request.url.params
         if request.url.path == "/events/keyset":
             return self._events(q)
+        if request.url.path == "/markets/keyset":
+            return self._markets(q)
         if request.url.path == "/v2/status":
             at = datetime.fromtimestamp(self.clock.now, UTC).isoformat()
             behind = {"source": "a_contract", "block": 1000 - self.behind_blocks, "behind_max": self.behind_blocks}
@@ -99,12 +103,30 @@ class FakePolymarket:
         return self._prices(q)
 
     def _events(self, q: httpx.QueryParams) -> httpx.Response:
-        listing = self.closed if q["closed"] == "true" else self.open
+        if "slug" in q:
+            listing = [e for e in (*self.open, *self.closed) if e["slug"] == q["slug"]]
+        else:
+            listing = [
+                e for e in (self.closed if q["closed"] == "true" else self.open)
+                if self.only_under.get(str(e["id"]), q["tag_slug"]) == q["tag_slug"]
+            ]
         at = int(q.get("after_cursor", "0"))
         more = at + self.page < len(listing)
         return httpx.Response(
             200, json={"events": listing[at : at + self.page], "next_cursor": str(at + self.page) if more else None}
         )
+
+    def _markets(self, q: httpx.QueryParams) -> httpx.Response:
+        """As the real one: a closed market is found only if closed ones are asked for."""
+        name = {"id": "id", "slug": "slug", "condition_ids": "conditionId", "clob_token_ids": "clobTokenIds"}
+        ((key, wanted),) = [(name[k], v) for k, v in q.multi_items() if k in name]
+        found = [
+            m | {"events": [{"slug": e["slug"]}]}
+            for e in (*self.open, *self.closed) for m in cast(list[dict[str, object]], e["markets"])
+            if wanted in (json.loads(str(m[key])) if key == "clobTokenIds" else [m[key]])
+            and m["closed"] is (q["closed"] == "true")
+        ]
+        return httpx.Response(200, json={"markets": found})
 
     def _prices(self, q: httpx.QueryParams) -> httpx.Response:
         start, end, bucket = int(q["start"]), int(q["end"]), int(q["bucket_seconds"])

@@ -38,7 +38,7 @@ class Window:
 
 class Cutter:
     def __init__(self, walk: Walk) -> None:
-        self._market = walk.market
+        self._market, self._asked = walk.market, walk.asked
         self._runs = [(midnight(first), midnight(last + ONE_DAY)) for first, last in walk.runs]  # newest first
         self._kept: list[Kept] = []
 
@@ -78,4 +78,5 @@ class Cutter:
             del self._kept[: above[-1]]
 
     def _window(self, start_s: int, end_s: int) -> Window:
-        return Window(fill_unit(self._market.token, self._market.condition, start_s, end_s), list(self._kept))
+        unit = fill_unit(self._market.token, self._market.condition, start_s, end_s, self._asked)
+        return Window(unit, list(self._kept))
