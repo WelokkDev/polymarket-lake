@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -75,9 +76,9 @@ class FakePolymarket:
     lag_s: int = 2
     behind_blocks: int = 1  # how far behind one contract's events are
 
-    def client(self) -> Client:
+    def client(self, *, log: Callable[[str], None] = lambda _: None) -> Client:
         http = httpx.Client(transport=httpx.MockTransport(self.handle))
-        return Client(http, clock=self.clock, sleep=self.clock.sleep)
+        return Client(http, clock=self.clock, sleep=self.clock.sleep, log=log)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         if self.die_after is not None and len(self.asked) >= self.die_after:

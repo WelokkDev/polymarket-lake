@@ -17,7 +17,8 @@ from polymarket_lake.config import TAG, Config
 from polymarket_lake.errors import PullRefused
 from polymarket_lake.query.refs import of_link
 from polymarket_lake.source import catalog, routes, trades
-from polymarket_lake.source.client import REQUESTS_PER_SECOND, Client, RequestFailed
+from polymarket_lake.source.client import Client, RequestFailed, ToldToStop
+from polymarket_lake.source.pace import REQUESTS_PER_SECOND
 from polymarket_lake.store import followed, layout, manifest
 from polymarket_lake.store.build import Built, build_all
 from polymarket_lake.store.held import UNREADABLE, Stored, selected
@@ -79,6 +80,7 @@ class Puller:
         self._client = client
         self._clock = clock
         self._log = log
+        self._unlisted: dict[str, str] = {}  # tags and events whose listing did not arrive, and why
         self._unreadable: set[str] = set()  # the days of catalog folders passed over
         self._failures = 0
         self._markets: set[str] = set()  # conditions, for prices or fills
@@ -127,8 +129,8 @@ class Puller:
         with self._landing(CATALOG) as writer:
             for tag in tags:
                 closed = catalog_unit("closed", tag, now, since=since[tag], asked=asked)
-                self._fetch(writer, catalog_unit("open", tag, now, asked=asked), routes.open_events(tag))
-                self._fetch(writer, closed, routes.closed_events(tag, since[tag]))
+                self._list(writer, tag, catalog_unit("open", tag, now, asked=asked), routes.open_events(tag))
+                self._list(writer, tag, closed, routes.closed_events(tag, since[tag]))
                 self._log(f"catalog: {tag}, and its markets closed since {since[tag]}")
 
     def _listings(self, kind: str, tag: str) -> Iterator[Stored]:
@@ -210,8 +212,7 @@ class Puller:
     def _snapshot(self, tag: str) -> dict[str, catalog.Market]:
         closed, opened = self._closed(tag), next(self._listings("open", tag), None)
         if not closed or opened is None:
-            kind = "open" if closed else "closed"
-            raise PullRefused(f"no readable {kind} listing of {tag!r}; is it a Polymarket tag?")
+            raise self._no_listing(tag)
         found: dict[str, catalog.Market] = {}
         for stored in (*reversed(closed), opened):  # what is newer replaces what is older
             snap = catalog.parse(stored.payloads())
@@ -221,6 +222,10 @@ class Puller:
         if not found:
             raise PullRefused(f"tag {tag!r} lists no markets; is it a Polymarket tag?")
         return found
+
+    def _no_listing(self, name: str) -> PullRefused:
+        why = self._unlisted.get(name, "what Polymarket sent cannot be read")
+        return PullRefused(f"no list of the markets of {name!r}: {why}")
 
     # ---------- markets by name ----------
 
@@ -237,7 +242,7 @@ class Puller:
         if units:
             with self._landing(CATALOG) as writer:
                 for slug, unit in units.items():
-                    self._fetch(writer, unit, routes.event(slug))
+                    self._list(writer, slug, unit, routes.event(slug))
                     self._log(f"catalog: {slug}")
             self._build()
         else:
@@ -246,7 +251,7 @@ class Puller:
         for ref, slug, condition in wanted:
             stored = next(self._listings("event", slug), None)
             if stored is None or stored.unit != units.get(slug, stored.unit):
-                raise PullRefused(f"no readable listing of {slug!r}, the event of {ref!r}")
+                raise self._no_listing(slug)
             markets = catalog.parse(stored.payloads()).markets
             asks = [
                 plan.Ask(m, once.first, once.last, ONCE) for m in markets.values()
@@ -277,6 +282,8 @@ class Puller:
                 request = routes.event(name)
                 if json.loads(self._client.get(request.url, request.params).text)["events"]:
                     return name, None
+        except ToldToStop as e:
+            raise _GaveUp(e.why) from e
         except (RequestFailed, ValueError, KeyError, TypeError) as e:
             raise PullRefused(f"could not look up {ref!r} on Polymarket: {e}") from e
         raise PullRefused(f"Polymarket has no market or event {ref!r}: give its slug, a polymarket.com link, or a whole id")
@@ -334,6 +341,8 @@ class Puller:
     def _fills(self, choose: Callable[[plan.Held, float, float], dict[str, plan.Ask]]) -> None:
         try:
             served = trades.served_until(self._client.get(routes.STATUS_URL, ()).text)
+        except ToldToStop as e:
+            raise _GaveUp(e.why) from e
         except (RequestFailed, ValueError) as e:
             self.result.failed.append(f"{FILLS}: Polymarket did not say how far its feed is complete ({e})")
             return
@@ -402,6 +411,10 @@ class Puller:
 
     @contextmanager
     def _landing(self, stream: str) -> Generator[LandingWriter]:
+        try:
+            self._client.check()  # clean keeps a file without answers for good: make none
+        except ToldToStop as e:
+            raise _GaveUp(e.why) from e
         writer = LandingWriter(self._root, stream, clock=self._clock)
         reason = "interrupted"
         try:
@@ -415,10 +428,18 @@ class Puller:
             size = writer.path.stat().st_size
             self.result.landing_bytes[stream] = self.result.landing_bytes.get(stream, 0) + size
 
+    def _list(self, writer: LandingWriter, name: str, listing: Unit, request: routes.Request) -> None:
+        """Fetch a listing. `name`: its tag or event."""
+        why = self._fetch(writer, listing, request)
+        if why is not None:
+            self._unlisted[name] = why
+
     def _fetch(
         self, writer: LandingWriter, unit: Unit, request: routes.Request, promised_until: int | None = None
-    ) -> None:
-        """`promised_until`: an answer received later is kept in landing but the window is not
+    ) -> str | None:
+        """Returns why it failed, if a request did.
+
+        `promised_until`: an answer received later is kept in landing but the window is not
         finished. A plan outlives its margin when a pull runs long or the machine sleeps, and an
         empty answer from past the promise would otherwise count as a held day for good."""
         writer.unit(unit)
@@ -429,7 +450,7 @@ class Puller:
                 writer.resp(unit, page, request.url, ask, answer.recv_ms, answer.text)
                 if promised_until is not None and answer.recv_ms > promised_until * 1000:
                     self._expired(writer, unit)
-                    return
+                    return None
                 page += 1
                 try:
                     then = request.following(answer.text)
@@ -442,9 +463,10 @@ class Puller:
                 ask = then
         except RequestFailed as e:
             self._failed(writer, unit, e)
-            return
+            return e.why
         self._failures = 0
         writer.done(unit, page)
+        return None
 
     def _expired(self, writer: LandingWriter, unit: Unit) -> None:
         writer.fail(unit, None, "answered after the promise ran out")
@@ -453,6 +475,8 @@ class Puller:
     def _failed(self, writer: LandingWriter, unit: Unit, e: RequestFailed) -> None:
         writer.fail(unit, e.status, e.why)
         self.result.failed.append(f"{unit.id}: {e.why}")
+        if isinstance(e, ToldToStop):
+            raise _GaveUp(e.why) from e
         self._failures += 1
         if self._failures >= GIVE_UP_AFTER:
             raise _GaveUp(f"{GIVE_UP_AFTER} requests in a row failed; last: {e.why}") from e

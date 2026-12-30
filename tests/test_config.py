@@ -11,10 +11,8 @@ from polymarket_lake.errors import ConfigError
 
 
 @pytest.fixture(autouse=True)
-def no_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def no_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("POLYMARKET_LAKE_PATH", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
 
 
 def write(tmp_path: Path, text: str) -> Path:

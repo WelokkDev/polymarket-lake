@@ -139,7 +139,7 @@ def _once(args: argparse.Namespace) -> Once | None:
 
 def _cmd_pull(cfg: Config, args: argparse.Namespace) -> Report:
     once = _once(args)
-    client = Client()
+    client = Client(log=_say)
     try:
         with lock(cfg.root):
             puller = Puller(cfg, client, once=once, clock=_clock, log=_say)

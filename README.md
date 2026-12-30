@@ -8,7 +8,7 @@ Save [Polymarket](https://polymarket.com) market data on your own disk, as Parqu
 Unofficial, and not affiliated with Polymarket. It calls Polymarket's public API,
 without a key and well under the published rate limits. Read
 [their terms](https://polymarket.com/tos) before using it, and don't republish what
-you collect.
+you collect. Professional firms need a written agreement with Polymarket to use its data.
 
 ## Status
 
@@ -33,6 +33,8 @@ missing. Older days come at 5 minutes (up to 60 days back), 30 minutes (90) or 1
 
 Trades are off until you set `fills = true` in the settings. The first pull then goes back up to 3 years,
 which can take hours. You can stop it: the next one goes on from there.
+
+All pulls on your computer share one speed, so you don't have to think about rate limits.
 
 ### Getting just one thing
 
@@ -154,7 +156,7 @@ Don't run `ruff format`: it would rewrite most files. Follow the style of the fi
 | `query/` | Reading the lake: `connect()`, its views, and the commands that read. |
 | `plan.py`, `pull.py`, `walk.py`, `status.py` | What to ask for, asking for it, cutting the trade feed into days, what is held. |
 | `cli.py`, `report.py`, `config.py` | `pmlake` and its settings. |
-| `errors.py`, `units.py`, `times.py`, `values.py`, `version.py` | Shared by all of them. |
+| `errors.py`, `units.py`, `times.py`, `values.py`, `filelock.py`, `version.py` | Shared by all of them. |
 
 ## License
 

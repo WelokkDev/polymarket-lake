@@ -79,7 +79,7 @@ def test_new_checks_are_applied_to_what_is_already_stored(world: World, monkeypa
     with monkeypatch.context() as patch:
         patch.setattr(checks, "check", strict)
         patch.setattr(checks, "VERSION", checks.VERSION - 1)
-        with pytest.raises(PullRefused, match="no readable"):
+        with pytest.raises(PullRefused, match="cannot be read"):
             world.pull()
     assert parts.recheck(world.root) == 1
     r = world.pull()

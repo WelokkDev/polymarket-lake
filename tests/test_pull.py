@@ -129,7 +129,7 @@ def test_a_tag_with_no_list_does_not_stop_the_others(world: World, monkeypatch: 
     monkeypatch.setattr(world.poly, "handle", handle)
     r = world.pull()
     assert r.wanted == {"prices_1m": 2}
-    assert r.failed[-1] == ("no readable closed listing of 'films'; is it a Polymarket tag?" if fails else "tag 'films' lists no markets; is it a Polymarket tag?")
+    assert r.failed[-1] == ("no list of the markets of 'films': HTTP 400: no" if fails else "tag 'films' lists no markets; is it a Polymarket tag?")
 
 
 def test_nothing_to_watch_is_refused(world: World) -> None:
