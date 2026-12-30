@@ -35,6 +35,23 @@ class PricePoint:
 
 
 @dataclass(frozen=True, slots=True)
+class Fill:
+    """One side of a trade."""
+
+    at: datetime  # its block's time
+    tx: str  # its transaction
+    position: int  # 1 for the taker, then the makers
+    role: Literal["taker", "maker"]
+    side: Literal["BUY", "SELL"]  # what this wallet did
+    outcome: str | None  # what it bought or sold; None if the catalog does not name it, or Polymarket did not label it
+    price: Decimal
+    size: Decimal  # shares
+    usd: Decimal  # price times size
+    wallet: str
+    balanced: bool  # False if its trade does not add up: a fill of it is missing or wrong
+
+
+@dataclass(frozen=True, slots=True)
 class LatestMarket:
     """A market as last listed: what names it, and its whole row of `markets_latest`."""
 
@@ -76,9 +93,21 @@ class CoverageRun:
 
 
 @dataclass(frozen=True, slots=True)
+class FillRun:
+    """Consecutive days of a market's fills held."""
+
+    first: date
+    last: date
+    days: int
+    fills: int  # both sides of each trade
+
+
+@dataclass(frozen=True, slots=True)
 class MarketHoldings:
     """Everything held about one market."""
 
     market: LatestMarket
     coverage: list[CoverageRun]
     newest: PricePoint | None  # the last price held
+    fills: list[FillRun]
+    unbalanced: list[date]  # the day of each trade that does not add up

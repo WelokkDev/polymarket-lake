@@ -14,8 +14,11 @@ from polymarket_lake.units import TIER_BY_STREAM, Unit
 
 EVENTS_URL = "https://gamma-api.polymarket.com/events/keyset"
 PRICES_URL = "https://data-api.polymarket.com/v2/prices-history"
+TRADES_URL = "https://data-api.polymarket.com/v2/trades"
+STATUS_URL = "https://data-api.polymarket.com/v2/status"
 PAGE = 100
 MAX_POINTS = 10_000
+FILLS_PER_DAY, MAX_FILLS = 100, 1000  # how large a page of fills to ask for
 # both versions are asked for: the docs say Protocol V2 markets are left out otherwise
 _VERSIONS = (("version", "v1"), ("version", "v2"))
 
@@ -48,14 +51,30 @@ def prices(unit: Unit) -> Request:
         ("token_id", unit.token), ("start", str(unit.start_s)), ("end", str(unit.end_s)),
         ("bucket_seconds", str(TIER_BY_STREAM[unit.stream].bucket_s)), ("limit", str(MAX_POINTS)),
     )
+    return Request(PRICES_URL, params, _by_cursor(params))
 
+
+def trades(condition: str, days: int) -> Request:
+    """Both sides of every trade in a market, newest first: the feed takes no dates, so `days` is
+    how far back the caller will follow it. A page is stored whole even if little of it is needed,
+    so a short walk asks for small ones, but never for none: `days` is 0 if this machine's clock is
+    behind Polymarket's, and an answer to `limit=0` looks like the end of the feed."""
+    params = (
+        ("condition", condition), ("taker_only", "false"),
+        # left out, fills under 0.01 shares are hidden, and their transactions no longer add up
+        ("filter_amount", "0.000001"), ("limit", str(min(MAX_FILLS, FILLS_PER_DAY * max(days, 1)))),
+    )
+    return Request(TRADES_URL, params, _by_cursor(params))
+
+
+def _by_cursor(params: Params) -> Callable[[str], Params | None]:
     def following(text: str) -> Params | None:
         pagination = _page(text)["pagination"]
         if not pagination.get("has_more"):
             return None
         return (*params, ("cursor", str(pagination["next_cursor"])))
 
-    return Request(PRICES_URL, params, following)
+    return following
 
 
 def _events(params: Params, since: datetime | None = None) -> Request:

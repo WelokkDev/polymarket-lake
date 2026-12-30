@@ -11,6 +11,8 @@ from polymarket_lake.errors import (
 )
 from polymarket_lake.query.answers import (
     CoverageRun,
+    Fill,
+    FillRun,
     FoundMarket,
     LatestMarket,
     MarketHoldings,
@@ -22,7 +24,7 @@ from polymarket_lake.query.lake import Lake, connect
 from polymarket_lake.version import __version__
 
 __all__ = [
-    "Ambiguous", "BronzeError", "ConfigError", "CoverageRun", "FoundMarket", "Lake", "LakeError", "LatestMarket",
-    "MarketHoldings", "NotCovered", "NotFound", "Price", "PricePoint", "PriceStatus", "TimeRefused", "__version__",
-    "connect",
+    "Ambiguous", "BronzeError", "ConfigError", "CoverageRun", "Fill", "FillRun", "FoundMarket", "Lake", "LakeError",
+    "LatestMarket", "MarketHoldings", "NotCovered", "NotFound", "Price", "PricePoint", "PriceStatus", "TimeRefused",
+    "__version__", "connect",
 ]

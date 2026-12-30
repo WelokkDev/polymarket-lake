@@ -1,6 +1,6 @@
 """The transforms are the SQL files in sql/, run in order by `prepare`; `read` then hands them
-bronze and `run` makes one day of it at a time. Price windows cover several days, so theirs are
-parsed once by `hold` and kept until `release`. A table's version is the SHA-256 of its definition
+bronze and `run` makes one day of it at a time. Windows of prices and fills cover several days, so
+they are parsed once by `hold` and kept until `release`. A table's version is the SHA-256 of its definition
 in tables.py and of the files it runs, so changing either rebuilds every day of the table."""
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ class Page(NamedTuple):
     page: int
     token: str | None
     payload: str
+    condition: str | None = None
 
 
 def files(table: Table) -> tuple[str, ...]:
@@ -100,27 +101,27 @@ def read(con: duckdb.DuckDBPyConnection, root: Path, table: Table, inputs: Seque
         "SEMI JOIN wanted w ON d.filename = w.file AND d.unit = w.unit",
         [sorted(set(found))],
     )
-    rows = con.execute("SELECT unit, page, token, payload FROM pages ORDER BY unit, page").fetchall()
+    rows = con.execute("SELECT unit, page, token, payload, condition FROM pages ORDER BY unit, page").fetchall()
     return [Page(*row) for row in rows]
 
 
-def hold(con: duckdb.DuckDBPyConnection) -> None:
-    """Price tables only: parse the windows in `pages` and add their points to `points`."""
-    con.execute("INSERT INTO points SELECT * FROM parsed")
+def hold(con: duckdb.DuckDBPyConnection, kept: str) -> None:
+    """Parse the windows in `pages` and add their rows to `kept`, the table the transform reads."""
+    con.execute(f"INSERT INTO {kept} SELECT * FROM parsed")
 
 
-def release(con: duckdb.DuckDBPyConnection, units: Sequence[str]) -> None:
-    """Price tables only: drop these windows from `points`. A copy without them, because rows
-    DuckDB deletes can go on taking up memory."""
+def release(con: duckdb.DuckDBPyConnection, kept: str, units: Sequence[str]) -> None:
+    """Drop these windows from `kept`. A copy without them, because rows DuckDB deletes can go on
+    taking up memory."""
     con.execute(
-        "CREATE OR REPLACE TEMP TABLE points AS SELECT * FROM points WHERE unit NOT IN (SELECT unnest(?::VARCHAR[]))",
+        f"CREATE OR REPLACE TEMP TABLE {kept} AS SELECT * FROM {kept} WHERE unit NOT IN (SELECT unnest(?::VARCHAR[]))",
         [units],
     )
 
 
 def run(con: duckdb.DuckDBPyConnection, table: Table, day: str, inputs: Sequence[Input]) -> None:
-    """Leave the day's rows in table `out`, in file order, made from `pages` or, for prices, from
-    the windows in `points` that are among these inputs."""
+    """Leave the day's rows in table `out`, in file order, made from `pages` or, for prices and
+    fills, from the windows held that are among these inputs."""
     start_s = midnight(date.fromisoformat(day))
     con.execute("DELETE FROM job")
     con.execute("INSERT INTO job VALUES (?::DATE, ?, ?)", [day, start_s, start_s + DAY_S])

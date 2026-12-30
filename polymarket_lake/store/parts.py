@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 import duckdb
 
@@ -14,6 +15,7 @@ from polymarket_lake.errors import BronzeError
 from polymarket_lake.store import checks, layout, parquet
 from polymarket_lake.store.files import combined, read_json, sha256_file, staged_folder, write_json
 from polymarket_lake.store.landing import Fetched, Scan
+from polymarket_lake.times import day_of
 from polymarket_lake.units import Unit, unit_from_json
 from polymarket_lake.version import __version__
 
@@ -39,6 +41,7 @@ COLUMNS = (
 class Written:
     folder: Path
     not_ok: list[str]  # units that failed a check
+    unbalanced: list[str]  # trades that do not add up, and where they are
     bytes: int
 
 
@@ -53,7 +56,7 @@ def write(root: Path, batch: Sequence[Fetched], landing: Path, seen: Scan, now_m
         _write_data(file, batch, meta)
         if read_back(file) != {(f.unit.id, p.n): (p.sha256, p.recv_ms) for f in batch for p in f.pages}:
             raise BronzeError(f"{final}: what was read back differs from what was written")
-        not_ok = _write_checks(tmp, ((f.unit, [p.payload for p in f.pages]) for f in batch))
+        verdicts = _write_checks(tmp, ((f.unit, [p.payload for p in f.pages]) for f in batch))
         write_json(
             tmp / layout.PART,
             {
@@ -71,7 +74,7 @@ def write(root: Path, batch: Sequence[Fetched], landing: Path, seen: Scan, now_m
             },
         )
         size = sum(p.stat().st_size for p in tmp.iterdir())
-    return Written(final, not_ok, size)
+    return Written(final, [uid for uid, (problems, _) in verdicts.items() if problems], _unbalanced(verdicts), size)
 
 
 def _write_data(file: Path, batch: Sequence[Fetched], meta: dict[str, str]) -> None:
@@ -90,21 +93,30 @@ def _write_data(file: Path, batch: Sequence[Fetched], meta: dict[str, str]) -> N
         parquet.copy_out(con, "SELECT * FROM t", file, meta)
 
 
-def _write_checks(folder: Path, units: Iterable[tuple[Unit, Sequence[str]]]) -> list[str]:
-    """Judge the units; returns the ones that failed."""
+def _write_checks(folder: Path, units: Iterable[tuple[Unit, Sequence[str]]]) -> dict[str, checks.Verdict]:
+    """Judge the units; returns the verdicts, by unit."""
     verdicts = {unit.id: checks.check(unit, texts) for unit, texts in units}
     judged = {uid: {"problems": problems, "facts": facts} for uid, (problems, facts) in verdicts.items()}
     write_json(folder / layout.CHECKS, {"version": checks.VERSION, "units": judged})
-    return [uid for uid, (problems, _) in verdicts.items() if problems]
+    return verdicts
+
+
+def _unbalanced(verdicts: dict[str, checks.Verdict]) -> list[str]:
+    return [
+        f"{trade['tx']} on {day_of(trade['ts'])} in {uid.split('/')[1]}"
+        for uid, (_, facts) in verdicts.items() for trade in cast(list[dict[str, Any]], facts.get("unbalanced", []))
+    ]
 
 
 def recheck(root: Path) -> int:
-    """Re-run the checks on every part checked by another version of them."""
+    """Re-run the checks on every part checked by another version of them, or whose verdicts cannot be read."""
     count = 0
     for folder in layout.all_parts(root):
-        judged = folder / layout.CHECKS
-        if judged.exists() and read_json(judged)["version"] == checks.VERSION:
-            continue
+        try:
+            if read_json(folder / layout.CHECKS)["version"] == checks.VERSION:
+                continue
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
         if data_issues(folder):
             raise BronzeError(f"{folder}: damaged; run verify")
         texts: dict[str, list[str]] = {}

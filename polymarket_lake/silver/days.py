@@ -1,14 +1,15 @@
 """Making one day of silver: a folder, as in FORMAT.md.
 
 A day is written in .staging/silver/, read back, compared and checked against its bronze apart from
-the SQL (checks.py), and only then takes its place. `PriceDays` and `MarketDays` are where the
-tables differ: how their bronze is read, and how a day is checked."""
+the SQL (checks.py), and only then takes its place. `PriceDays`, `FillDays` and `MarketDays` are
+where the tables differ: how their bronze is read, and how a day is checked."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from datetime import date
+from itertools import batched
 from pathlib import Path
 
 import duckdb
@@ -16,7 +17,7 @@ import duckdb
 from polymarket_lake.silver import checks, transform
 from polymarket_lake.silver.checks import NONE, MarketKey, Stats, Values, Window
 from polymarket_lake.silver.inputs import FORMAT, Input, inputs_sha256
-from polymarket_lake.silver.tables import COVERAGE, PriceTable, Table
+from polymarket_lake.silver.tables import COVERAGE, FILL_TABLE, PriceTable, Table
 from polymarket_lake.silver.transform import Page
 from polymarket_lake.store import layout, parquet
 from polymarket_lake.store.files import sha256_file, staged_folder, write_json
@@ -125,18 +126,24 @@ class DayBuilder(ABC):
         )
 
 
-class PriceDays(DayBuilder):
-    """A price window covers up to 14 days. It is read once, parsed once in SQL and once in
-    checks.py, and held until the last day in `todo` that needs it."""
+class WindowDays(DayBuilder):
+    """For tables made from windows of several days. A window is read once, parsed once in SQL and
+    once in checks.py, and held until the last day in `todo` that needs it."""
+
+    _kept: str  # the transform's table of rows held
+    _at_once: int  # windows whose answers are in memory together
 
     def __init__(
-        self, con: duckdb.DuckDBPyConnection, root: Path, table: PriceTable, version: str,
+        self, con: duckdb.DuckDBPyConnection, root: Path, table: Table, version: str,
         todo: Mapping[str, Sequence[Input]],
     ) -> None:
         super().__init__(con, root, table, version, todo)
-        self._bucket_s = table.bucket_s
-        self._windows: dict[str, Window] = {}  # by unit: those in the table `points`
+        self._windows: dict[str, Window] = {}  # by unit: those in the table `_kept`
         self._last = {i.unit: day for day, inputs in todo.items() for i in inputs}
+
+    @abstractmethod
+    def _parse(self, pages: list[Page]) -> dict[str, Window]:
+        """What checks.py makes of the windows in these rows."""
 
     def build(self, day: str, now_ms: int) -> tuple[int, int]:
         try:
@@ -145,28 +152,50 @@ class PriceDays(DayBuilder):
             self._release([unit for unit in self._windows if self._last[unit] == day])
 
     def _load(self, day: str, inputs: Sequence[Input]) -> None:
-        new = [i for i in inputs if i.unit not in self._windows]
-        if new:
-            found = checks.windows(self._read(day, new), self._bucket_s)
-            transform.hold(self._con)
+        for new in batched([i for i in inputs if i.unit not in self._windows], self._at_once):
+            found = self._parse(self._read(day, new))
+            transform.hold(self._con, self._kept)
             self._windows |= found
 
     def _release(self, units: list[str]) -> None:
         if units:
-            transform.release(self._con, units)
+            transform.release(self._con, self._kept, units)
             for unit in units:
                 del self._windows[unit]
 
     def _check(
         self, day: str, inputs: Sequence[Input], file: Path, found: dict[str, Stats]
     ) -> tuple[dict[str, Stats], list[str]]:
-        sent, problems = checks.prices((self._windows[i.unit] for i in inputs), midnight(date.fromisoformat(day)))
-        problems.extend(f"{token}: rows for a market no window covers" for token in found.keys() - sent.keys())
+        sent, problems = checks.on_day((self._windows[i.unit] for i in inputs), midnight(date.fromisoformat(day)))
+        problems.extend(f"{market}: rows for a market no window covers" for market in found.keys() - sent.keys())
         problems.extend(
-            f"{token}: {found.get(token, NONE)} in silver, {stats} in bronze"
-            for token, stats in sorted(sent.items()) if found.get(token, NONE) != stats
+            f"{market}: {found.get(market, NONE)} in silver, {stats} in bronze"
+            for market, stats in sorted(sent.items()) if found.get(market, NONE) != stats
         )
-        return sent, problems  # a token whose window held no points is covered too, with 0 rows
+        return sent, problems  # a market whose window held nothing is covered too, with 0 rows
+
+
+class PriceDays(WindowDays):
+    _kept = "points"
+    _at_once = 1000
+
+    def __init__(
+        self, con: duckdb.DuckDBPyConnection, root: Path, table: PriceTable, version: str,
+        todo: Mapping[str, Sequence[Input]],
+    ) -> None:
+        super().__init__(con, root, table, version, todo)
+        self._bucket_s = table.bucket_s
+
+    def _parse(self, pages: list[Page]) -> dict[str, Window]:
+        return checks.windows(pages, self._bucket_s)
+
+
+class FillDays(WindowDays):
+    _kept = "held"
+    _at_once = 16  # each can be as large as walk.WINDOW_BYTES
+
+    def _parse(self, pages: list[Page]) -> dict[str, Window]:
+        return checks.fills(pages)
 
 
 class MarketDays(DayBuilder):
@@ -203,4 +232,6 @@ def day_builder(
 ) -> DayBuilder:
     if isinstance(table, PriceTable):
         return PriceDays(con, root, table, version, todo)
+    if table.name == FILL_TABLE.name:
+        return FillDays(con, root, table, version, todo)
     return MarketDays(con, root, table, version, todo)

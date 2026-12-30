@@ -1,6 +1,6 @@
 """What a day of silver should hold, worked out again in Python from the same bronze, apart from
-the SQL that made it: every price point, and for markets which ones each listing page holds and
-their MARKET_FIELDS, not their other columns. A day whose silver differs is not stored."""
+the SQL that made it: every price point, every fill, and for markets which ones each listing page
+holds and their MARKET_FIELDS, not their other columns. A day whose silver differs is not stored."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from polymarket_lake.store.files import combined, sha256_text
 from polymarket_lake.times import DAY_S
 
 PLACES = Decimal("1E-10")  # silver prices are DECIMAL(12, 10)
+SIZE_PLACES = Decimal("1E-6")  # and sizes DECIMAL(18, 6)
 
 MarketKey = tuple[str, int, str | None, str | None]  # listing, page, event id, market id
 MARKET_FIELDS = ("condition", "tokens", "token", "outcomes", "closed", "end_date", "closed_time")
@@ -46,11 +47,11 @@ NONE = Stats(0, None, None, sha256_text(""))
 
 @dataclass(frozen=True, slots=True)
 class Window:
-    """What silver should hold of one price window, worked out once for all the days it covers. Days
-    are named by the midnight they start at."""
+    """What silver should hold of one window of prices or fills, worked out once for all the days it
+    covers. Days are named by the midnight they start at."""
 
-    token: str
-    days: dict[int, Stats]  # a day without points is left out
+    market: str  # as the table names it: a token for prices, a condition for fills
+    days: dict[int, Stats]  # a day without rows is left out
     problems: dict[int, list[str]]
 
 
@@ -72,11 +73,16 @@ def inputs(pages: Sequence[Page], wanted: Sequence[Input]) -> list[str]:
 
 
 def windows(pages: Sequence[Page], bucket_s: int) -> dict[str, Window]:
-    """The windows in these rows, by unit. A unit's rows must be together."""
-    return {unit: _window(unit, list(rows), bucket_s) for unit, rows in groupby(pages, key=lambda page: page.unit)}
+    """The price windows in these rows, by unit. A unit's rows must be together."""
+    return {unit: _prices(unit, list(rows), bucket_s) for unit, rows in groupby(pages, key=lambda page: page.unit)}
 
 
-def _window(unit: str, pages: list[Page], bucket_s: int) -> Window:
+def fills(pages: Sequence[Page]) -> dict[str, Window]:
+    """`windows`, for fills."""
+    return {unit: _fills(unit, list(rows)) for unit, rows in groupby(pages, key=lambda page: page.unit)}
+
+
+def _prices(unit: str, pages: list[Page], bucket_s: int) -> Window:
     found: dict[int, list[tuple[int, str]]] = {}
     problems: dict[int, list[str]] = {}
     for page in pages:
@@ -84,7 +90,7 @@ def _window(unit: str, pages: list[Page], bucket_s: int) -> Window:
             ts, resolution = point["timestamp"], point["resolution_seconds"]
             if resolution == 0:
                 continue
-            day, price = ts - ts % DAY_S, _stored(point["price"])
+            day, price = ts - ts % DAY_S, _stored(point["price"], PLACES)
             if resolution != bucket_s:
                 problems.setdefault(day, []).append(f"{unit}: a point of {resolution} s, asked for {bucket_s}")
             elif price is None:
@@ -98,28 +104,61 @@ def _window(unit: str, pages: list[Page], bucket_s: int) -> Window:
     return Window(str(pages[0].token), {day: _stats(points) for day, points in found.items()}, problems)
 
 
+def _fills(unit: str, pages: list[Page]) -> Window:
+    """The first and last day found can be cut short: they are outside the window, on the pages at
+    its edges, and no day is made from them."""
+    found: dict[int, list[tuple[int, str, str]]] = {}  # newest first: each fill's transaction, and its line in part
+    problems: dict[int, list[str]] = {}
+    positions: Counter[str] = Counter()
+    owed: dict[str, Decimal] = {}  # by transaction: the taker's size less its makers'
+    for page in pages:
+        for fill in json.loads(page.payload, parse_float=str)["data"]:
+            ts, tx = fill["timestamp"], fill["transaction_hash"]
+            positions[tx] += 1
+            day, price, size = ts - ts % DAY_S, _stored(fill["price"], PLACES), _stored(fill["size"], SIZE_PLACES)
+            if price is None or size is None:
+                problems.setdefault(day, []).append(f"{unit}: silver would round {fill['size']} at {fill['price']} in {tx}")
+            role = "taker" if positions[tx] == 1 else "maker"
+            owed[tx] = owed[tx] - Decimal(fill["size"]) if tx in owed else Decimal(fill["size"])
+            line = (
+                ts, tx, positions[tx], role, fill["token_id"], fill["outcome_index"], fill["side"], price, size,
+                fill["proxy_wallet"],
+            )
+            found.setdefault(day, []).append((ts, tx, ",".join(map(str, line))))
+    days = {
+        day: Stats(
+            len(lines), lines[-1][0], lines[0][0],
+            sha256_text("\n".join(
+                f"{seq},{line},{'false' if owed[tx] else 'true'}" for seq, (_, tx, line) in enumerate(reversed(lines), 1)
+            )),
+        )
+        for day, lines in found.items()
+    }
+    return Window(str(pages[0].condition), days, problems)
+
+
 @lru_cache(maxsize=100_000)  # few prices are distinct
-def _stored(sent: str | int) -> str | None:
-    """A price as silver writes it, or None if that would round it."""
-    price = Decimal(sent)
-    rounded = price.quantize(PLACES)
-    return format(rounded, "f") if rounded == price else None
+def _stored(sent: str | int, places: Decimal) -> str | None:
+    """A number as silver writes it, or None if that would round it."""
+    exact = Decimal(sent)
+    rounded = exact.quantize(places)
+    return format(rounded, "f") if rounded == exact else None
 
 
 def _stats(points: list[tuple[int, str]]) -> Stats:
     return Stats(len(points), points[0][0], points[-1][0], sha256_text("\n".join(f"{ts},{price}" for ts, price in points)))
 
 
-def prices(covering: Iterable[Window], start_s: int) -> tuple[dict[str, Stats], list[str]]:
-    """Each token's points in the UTC day that starts at start_s, from the windows covering it."""
+def on_day(covering: Iterable[Window], start_s: int) -> tuple[dict[str, Stats], list[str]]:
+    """Each market's rows in the UTC day that starts at start_s, from the windows covering it."""
     stats: dict[str, Stats] = {}
     problems: list[str] = []
     for window in covering:
         problems.extend(window.problems.get(start_s, []))
-        found, other = window.days.get(start_s, NONE), stats.get(window.token, NONE)
+        found, other = window.days.get(start_s, NONE), stats.get(window.market, NONE)
         if found.rows and other.rows:
-            problems.append(f"{window.token}: more than one window has points for the day")
-        stats[window.token] = found if found.rows else other
+            problems.append(f"{window.market}: more than one window has rows for the day")
+        stats[window.market] = found if found.rows else other
     return stats, problems
 
 
@@ -127,8 +166,9 @@ def markets(pages: Sequence[Page]) -> tuple[dict[MarketKey, list[Values]], list[
     """Every market in these rows. A list, as a page could hold one twice."""
     found: dict[MarketKey, list[Values]] = {}
     problems: list[str] = []
-    for unit, n, _, payload in pages:
-        for event in json.loads(payload)["events"]:
+    for page in pages:
+        unit, n = page.unit, page.page
+        for event in json.loads(page.payload)["events"]:
             inner: list[dict[str, Any]] = event.get("markets") or []
             for market in inner:
                 key = (unit, n, _text(event.get("id")), _text(market.get("id")))

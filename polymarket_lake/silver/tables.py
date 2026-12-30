@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from polymarket_lake.units import CATALOG, TIERS
+from polymarket_lake.units import CATALOG, FILLS, TIERS
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -30,11 +30,16 @@ class PriceTable(Table):
 
 
 PRICES = tuple(PriceTable(name=t.stream, stream=t.stream, bucket_s=t.bucket_s) for t in TIERS)
+FILL_TABLE = Table(
+    name=FILLS, stream=FILLS, sql="fills.sql", market="condition", order=("condition", "seq"),
+    line="concat_ws(',', s.seq, s.ts, s.tx, s.position, s.role, s.token, s.outcome_index, s.side, s.price, s.size, s.wallet, s.balanced)",
+    time="ts",
+)
 MARKETS = Table(
     name="markets", stream=CATALOG, sql="markets.sql", market="market_id",
     order=("market_id", "listing", "page", "event_id"), line="to_json(s)::VARCHAR",
 )
-TABLES = (*PRICES, MARKETS)
+TABLES = (*PRICES, FILL_TABLE, MARKETS)
 
 # the columns of a day's coverage.parquet, for every table
 COVERAGE = (

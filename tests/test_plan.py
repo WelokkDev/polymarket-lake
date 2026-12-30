@@ -23,7 +23,7 @@ def m(token: str = "101", **over: object) -> Market:
 
 
 def none() -> plan.Held:
-    return plan.Held({}, set())
+    return plan.Held()
 
 
 def days(units: list[Unit], stream: str | None = None) -> list[date]:
@@ -42,16 +42,18 @@ def test_every_day_is_taken_once_from_the_finest_tier_left() -> None:
     assert all_days[-1] == TODAY - timedelta(days=1)
     for tier in TIERS:
         mine = days(units, tier.stream)
-        assert mine and midnight(mine[0]) >= NOON - tier.retention_days * DAY_S + plan.MARGIN_S
+        assert mine
+        if tier.retention_days is not None:
+            assert midnight(mine[0]) >= NOON - tier.retention_days * DAY_S + plan.MARGIN_S
     assert len(days(units, "prices_1m")) == 6
-    assert len(all_days) == 89
+    assert OLD - timedelta(days=13) <= all_days[0] <= OLD  # 12-hour prices reach back to its first day
 
 
 def test_windows_never_exceed_the_chunk_or_overlap() -> None:
     units = plan.wanted_units([m(), m("201")], none(), NOON)
     for u in units:
         assert u.start_s is not None and u.end_s is not None
-        limit = {"prices_1m": 1, "prices_5m": 14, "prices_30m": 14}[u.stream]
+        limit = {"prices_1m": 1, "prices_5m": 14, "prices_30m": 14, "prices_12h": 14}[u.stream]
         assert 0 < u.end_s - u.start_s <= limit * DAY_S
     assert len({u.id for u in units}) == len(units)
 
@@ -69,7 +71,7 @@ def test_the_day_that_just_ended_waits_to_settle() -> None:
 
 
 def test_held_days_are_not_asked_for_again() -> None:
-    have = plan.Held({"101": {TODAY - timedelta(days=i) for i in range(1, 120)}}, {"101"})
+    have = plan.Held({"101": {TODAY - timedelta(days=i) for i in range(1, 460)}})
     assert plan.wanted_units([m()], have, NOON) == []
     have.days["101"].discard(TODAY - timedelta(days=3))
     assert days(plan.wanted_units([m()], have, NOON)) == [TODAY - timedelta(days=3)]
@@ -77,7 +79,7 @@ def test_held_days_are_not_asked_for_again() -> None:
 
 def test_a_gap_is_filled_from_the_finest_tier_that_still_holds_it() -> None:
     gap = {TODAY - timedelta(days=i) for i in range(1, 21)}
-    have = plan.Held({"101": {TODAY - timedelta(days=i) for i in range(1, 120)} - gap}, {"101"})
+    have = plan.Held({"101": {TODAY - timedelta(days=i) for i in range(1, 460)} - gap})
     units = plan.wanted_units([m()], have, NOON)
     assert set(days(units)) == gap
     assert len(days(units, "prices_1m")) == 6
@@ -109,11 +111,19 @@ def watch(markets: list[Market], have: plan.Held) -> set[str]:
 def test_a_market_is_watched_from_its_threshold_until_it_closes() -> None:
     quiet = m("1", volume_24h=10.0)
     assert watch([quiet, m("2")], none()) == {"2"}
-    assert watch([quiet], plan.Held({}, {"1"})) == {"1"}
+    assert watch([quiet], plan.Held({"1": set()})) == {"1"}
+
+
+def test_a_watch_goes_by_its_own_threshold_whatever_another_holds() -> None:
+    cfg = Config(Path("x"), 7, (Watch("all", ("geo",), True, 1000.0), Watch("big", ("geo",), False, 50_000.0, True)), None)
+    listed = {"geo": {x.condition: x for x in (m("1"), m("2", volume_24h=90_000.0), m("3", volume_24h=10.0))}}
+    have = plan.Held({"1": set(), "2": set()}, {"3": set()})
+    assert {x.token for x in plan.watched_for_fills(cfg, listed, have, NOON, NOON).values()} == {"2", "3"}
+    assert {x.token for x in plan.watched(cfg, listed, have, NOON).values()} == {"1", "2"}
 
 
 def held_through(last: date) -> plan.Held:
-    return plan.Held({"1": {last - timedelta(days=i) for i in range(120)}}, {"1"})
+    return plan.Held({"1": {last - timedelta(days=i) for i in range(460)}})
 
 
 def test_recently_closed_markets_are_finished_off() -> None:
@@ -121,7 +131,7 @@ def test_recently_closed_markets_are_finished_off() -> None:
     assert watch([m("1", closed=True, closed_on=recent, volume_24h=0.0)], none()) == {"1"}
     assert watch([m("1", closed=True, closed_on=old)], held_through(old)) == set()
     assert watch([m("1", closed=True, closed_on=recent, volume_1w=5.0)], none()) == set()
-    assert watch([m("1", closed=True, closed_on=recent, volume_1w=5.0)], plan.Held({}, {"1"})) == {"1"}
+    assert watch([m("1", closed=True, closed_on=recent, volume_1w=5.0)], plan.Held({"1": set()})) == {"1"}
 
 
 def test_a_market_that_closed_while_nobody_pulled_is_kept_until_its_days_are_held() -> None:

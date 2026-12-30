@@ -1,4 +1,4 @@
-"""The pmlake commands that read the lake: find, show, price, sql, and status of one market."""
+"""The pmlake commands that read the lake: find, show, price, fills, sql, and status of one market."""
 
 from __future__ import annotations
 
@@ -14,11 +14,12 @@ from polymarket_lake.errors import LakeError
 from polymarket_lake.query.answers import CoverageRun, MarketHoldings, PricePoint
 from polymarket_lake.query.lake import Lake
 from polymarket_lake.report import Report
-from polymarket_lake.times import utc
+from polymarket_lake.times import DAY_S, midnight, utc
 from polymarket_lake.values import is_list
 
 Lines = list[str]
 _WIDE = 60  # characters of a cell shown in a table
+_SHOWN = 5  # days named that hold a trade that does not add up
 
 
 def find(lake: Lake, words: Sequence[str], *, tag: str | None, open_only: bool, limit: int | None) -> Report:
@@ -29,7 +30,7 @@ def find(lake: Lake, words: Sequence[str], *, tag: str | None, open_only: bool, 
     shown = [
         {
             "slug": m.slug, "question": m.question, "state": "closed" if m.closed else "open",
-            "24h volume": _money(m.volume_24h), "ends": m.end_date, "price days": m.price_days,
+            "24h shares": _shares(m.volume_24h), "ends": m.end_date, "price days": m.price_days,
         }
         for m in found
     ]
@@ -53,11 +54,14 @@ def show(lake: Lake, ref: str) -> Report:
         f"  token       {plain(m['token']) or 'none yet'}",
         f"  outcomes    {outcomes}; prices are the chance of {first}",
         f"  state       {state}",
-        f"  volume      {_money(m['volume_24h'])} in 24 h, {_money(m['volume_1w'])} in a week, {_money(m['volume'])} in all",
+        f"  volume      {_shares(m['volume_24h'])} shares in 24 h, {_shares(m['volume_1w'])} in a week, "
+        f"{_shares(m['volume'])} in all",
         f"  book        bid {plain(m['best_bid'])}, ask {plain(m['best_ask'])}, last trade {plain(m['last_trade_price'])}",
         f"  as listed   {plain(_ms(m['recv_ms']))} ({m['listing']})",
         "prices held",
         *_coverage_lines(held.coverage, held.newest),
+        "fills held",
+        *_fill_lines(held),
     ]
     if m["description"]:
         lines.append("rules")
@@ -69,13 +73,19 @@ def coverage(lake: Lake, ref: str) -> Report:
     held = lake.show(ref)
     m = held.market
     named = {"slug": m.slug, "question": m.question, "market_id": m.market_id, "condition": m.condition, "token": m.token}
-    lines = [f"{m.slug}: {m.question}", *_coverage_lines(held.coverage, held.newest)]
+    lines = [
+        f"{m.slug}: {m.question}", "prices held", *_coverage_lines(held.coverage, held.newest),
+        "fills held", *_fill_lines(held),
+    ]
     return Report({"market": named} | _coverage_payload(held), lines)
 
 
 def _coverage_payload(held: MarketHoldings) -> dict[str, Any]:
     newest = asdict(held.newest) if held.newest is not None else None
-    return {"coverage": [asdict(run) for run in held.coverage], "newest": newest}
+    return {
+        "coverage": [asdict(run) for run in held.coverage], "newest": newest, "fills": [asdict(run) for run in held.fills],
+        "unbalanced": held.unbalanced,
+    }
 
 
 def _coverage_lines(runs: list[CoverageRun], newest: PricePoint | None) -> Lines:
@@ -89,6 +99,19 @@ def _coverage_lines(runs: list[CoverageRun], newest: PricePoint | None) -> Lines
     if newest is not None:
         lines.append(f"  newest {plain(newest.price)}, known {plain(newest.known_at)} ({_bucket(newest.bucket_s)})")
     return lines
+
+
+def _fill_lines(held: MarketHoldings) -> Lines:
+    lines = [f"  {r.first} to {r.last}  {r.days:>9,} days  {r.fills:>9,} fills" for r in held.fills] or ["  none"]
+    if held.unbalanced:
+        days = list(dict.fromkeys(map(str, held.unbalanced)))
+        more = f" and {len(days) - _SHOWN} more days" if len(days) > _SHOWN else ""
+        lines.append(f"  {_unbalanced(len(held.unbalanced))}: {', '.join(days[:_SHOWN])}{more}")
+    return lines
+
+
+def _unbalanced(count: int) -> str:
+    return f"{count:,} {'trade does' if count == 1 else 'trades do'} not add up, and may be wrong"
 
 
 def prices(lake: Lake, refs: Sequence[str], at: str, *, max_age: float | None) -> Report:
@@ -110,6 +133,33 @@ def prices(lake: Lake, refs: Sequence[str], at: str, *, max_age: float | None) -
         for p, ref in zip(found, refs, strict=True)
     ]
     return Report(payload, [f"at {plain(found[0].at)}", *_records_table(shown)])
+
+
+def fills(lake: Lake, ref: str, day: date, *, makers: bool, limit: int) -> Report:
+    """One UTC day of a market's trades. The totals are of the whole day, whatever the limit."""
+    start = midnight(day)
+    found = lake.fills(ref, utc(start), utc(start + DAY_S), makers=makers)
+    trades = [f for f in found if f.role == "taker"]
+    unbalanced = sum(not f.balanced for f in trades)
+    shares, usd = sum((f.size for f in trades), Decimal(0)), sum((f.usd for f in trades), Decimal(0))
+    payload = {
+        "day": day, "trades": len(trades), "shares": shares, "usd": usd, "unbalanced": unbalanced,
+        "fills": [asdict(f) for f in found[:limit]],
+    }
+    lines = [f"{ref} on {day} (UTC): {len(trades):,} trades, {_shares(shares)} shares for ${usd:,.0f}"]
+    if unbalanced:
+        lines.append(f"{_unbalanced(unbalanced)}; counted in these totals")
+    if found[:limit]:
+        lines.extend(_records_table([
+            {
+                "at": f.at, "role": f.role, "side": f.side, "outcome": f.outcome, "price": f.price, "shares": f.size,
+                "usd": round(f.usd, 2), "wallet": f.wallet,
+            } | ({"adds up": "" if f.balanced else "no"} if unbalanced else {})
+            for f in found[:limit]
+        ]))
+    if len(found) > limit:
+        lines.append(f"{len(found) - limit:,} more; see --limit")
+    return Report(payload, lines)
 
 
 def sql(lake: Lake, query: str) -> Report:
@@ -163,11 +213,13 @@ def _cut(text: str) -> str:
 
 
 def _bucket(seconds: int | None) -> str:
-    return "" if seconds is None else f"{seconds // 60}m"
+    if seconds is None:
+        return ""
+    return f"{seconds // 3600}h" if seconds >= 3600 else f"{seconds // 60}m"
 
 
-def _money(value: float | None) -> str:
-    return "?" if value is None else f"${value:,.0f}"
+def _shares(value: float | Decimal | None) -> str:
+    return "?" if value is None else f"{value:,.0f}"
 
 
 def _ms(value: int | None) -> datetime | None:

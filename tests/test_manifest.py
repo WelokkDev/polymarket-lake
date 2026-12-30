@@ -24,7 +24,7 @@ def test_a_plain_reader_gets_each_window_once_through_the_manifest(world: World)
     assert any("behind" in i for i in manifest.issues(world.root))
     assert manifest.sync(world.root) == ["prices_1m"]
     assert '"price":0.75' in through_manifest(world.root, "prices_1m")[uid].replace(" ", "")
-    for stream in ("catalog", "prices_5m", "prices_30m"):
+    for stream in ("catalog", "prices_5m", "prices_30m", "prices_12h"):
         assert set(through_manifest(world.root, stream)) == used(world.root, stream)
 
 
@@ -44,8 +44,8 @@ def test_the_manifest_can_be_deleted_and_never_misleads_while_it_is_behind(world
     before = status(world.root)
     shutil.rmtree(world.root / "manifest")
     assert status(world.root) == before
-    assert len([i for i in manifest.issues(world.root) if "missing" in i]) == 4
-    assert manifest.sync(world.root) == ["catalog", "prices_1m", "prices_5m", "prices_30m"]
+    assert len([i for i in manifest.issues(world.root) if "missing" in i]) == 5
+    assert manifest.sync(world.root) == ["catalog", "prices_1m", "prices_5m", "prices_30m", "prices_12h"]
     assert manifest.issues(world.root) == [] and manifest.sync(world.root) == []
     shutil.rmtree(world.root / "bronze" / "prices_1m" / f"start={YESTERDAY}" / "part=1")
     assert any("prices_1m.parquet is behind" in i for i in manifest.issues(world.root))
@@ -59,7 +59,7 @@ def test_a_manifest_judged_by_older_checks_is_worked_out_again(world: World, mon
     assert manifest.sync(world.root) == []
     monkeypatch.setattr(checks, "VERSION", checks.VERSION + 1)
     assert parts.recheck(world.root) == len(world.parts())
-    assert manifest.sync(world.root) == ["catalog", "prices_1m", "prices_5m", "prices_30m"]
+    assert manifest.sync(world.root) == ["catalog", "prices_1m", "prices_5m", "prices_30m", "prices_12h"]
     assert manifest.issues(world.root) == [] and manifest.sync(world.root) == []
 
 
@@ -73,7 +73,7 @@ def test_a_folder_that_cannot_be_read_does_not_stop_the_manifest(world: World) -
     shutil.rmtree(world.root / "manifest")
     (world.root / "manifest").mkdir()
     (world.root / "manifest" / "catalog.parquet").write_bytes(b"not parquet")
-    assert manifest.sync(world.root) == ["catalog", "prices_1m", "prices_5m", "prices_30m"]
+    assert manifest.sync(world.root) == ["catalog", "prices_1m", "prices_5m", "prices_30m", "prices_12h"]
     read = set(through_manifest(world.root, "prices_30m"))
     assert read and not read & inside
     assert set(through_manifest(world.root, "catalog")) == used(world.root, "catalog")

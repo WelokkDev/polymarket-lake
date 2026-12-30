@@ -10,10 +10,12 @@ from pathlib import Path
 import duckdb
 
 from polymarket_lake import config
-from polymarket_lake.errors import NotCovered, NotFound
+from polymarket_lake.errors import NotCovered, NotFound, TimeRefused
 from polymarket_lake.query import views
 from polymarket_lake.query.answers import (
     CoverageRun,
+    Fill,
+    FillRun,
     FoundMarket,
     LatestMarket,
     MarketHoldings,
@@ -73,7 +75,7 @@ class Lake:
             "SELECT m.slug, m.question, m.event_slug, m.closed, m.end_date, m.volume_24h, m.token, m.condition, "
             "m.market_id, coalesce(h.days, 0) AS price_days "
             "FROM markets_latest m "
-            "LEFT JOIN (SELECT market, count(*) AS days FROM price_coverage GROUP BY market) h ON h.market = m.token "
+            "LEFT JOIN (SELECT market, count(DISTINCT day) AS days FROM price_coverage GROUP BY market) h ON h.market = m.token "
             f"WHERE {' AND '.join(where) or 'true'} "
             "ORDER BY m.closed NULLS FIRST, m.volume_24h DESC NULLS LAST, m.market_id"
             + (f" LIMIT {int(limit)}" if limit is not None else ""),
@@ -88,9 +90,15 @@ class Lake:
     def show(self, ref: str) -> MarketHoldings:
         """Everything held about one market."""
         market = self.market(ref)
-        if not market.token:
-            return MarketHoldings(market, [], None)
-        return MarketHoldings(market, self.coverage(market.token), self.newest(market.token))
+        if not market.token or not market.condition:
+            return MarketHoldings(market, [], None, [], [])
+        unbalanced = self.con.execute(
+            "SELECT day FROM trades WHERE condition = ? AND NOT balanced ORDER BY day", [market.condition]
+        ).fetchall()
+        return MarketHoldings(
+            market, self.coverage(market.token), self.newest(market.token), self.fill_coverage(market.condition),
+            [day for (day,) in unbalanced],
+        )
 
     # ---------- prices ----------
 
@@ -136,6 +144,47 @@ class Lake:
         by_token = {p.token: p for p in self._asof(tokens, at, max_age)}
         return [by_token[t] for t in tokens]
 
+    # ---------- fills ----------
+
+    def fill_coverage(self, condition: str) -> list[FillRun]:
+        """The market's days of fills held, as runs of consecutive days."""
+        found = self.con.execute(
+            "SELECT min(day) AS first, max(day) AS last, count(*) AS days, sum(rows)::BIGINT AS fills "
+            "FROM (SELECT *, day - (row_number() OVER (ORDER BY day))::INTEGER AS run "
+            "      FROM coverage WHERE table_name = 'fills' AND market = ?) "
+            "GROUP BY run ORDER BY first",
+            [condition],
+        )
+        return [FillRun(**row) for row in parquet.records(found)]
+
+    def fills(
+        self, ref: str, start: datetime | str, end: datetime | str, *, makers: bool = False
+    ) -> list[Fill]:
+        """The market's trades from `start` up to `end`, oldest first, as their takers' fills: one per
+        trade, so sizes can be added up. With `makers`, the other side's fills too, each trade's after
+        its taker's. Refused if the lake does not hold every day of it."""
+        begin, until = (instant(t) if isinstance(t, str) else aware(t) for t in (start, end))
+        if until <= begin:
+            raise TimeRefused(f"{until.isoformat()} is not after {begin.isoformat()}")
+        market = self.market(ref)
+        first, last = begin.date(), (until - timedelta(microseconds=1)).date()
+        held = self.fill_coverage(market.condition) if market.condition else []
+        if not any(run.first <= first and last <= run.last for run in held):
+            days = ", ".join(f"{run.first} to {run.last}" for run in held) or "nothing"
+            raise NotCovered(f"the fills of {ref!r} are not all held from {first} to {last} (UTC); held: {days}")
+        found = self.con.execute(
+            'SELECT make_timestamptz(ts * 1000000) AS "at", tx, position, role, side, '
+            "(?::VARCHAR[])[outcome_index + 1] AS outcome, price, size, usd_of(price, size) AS usd, wallet, balanced FROM fills "
+            "WHERE condition = ? AND day BETWEEN ? AND ? AND ts >= epoch(?::TIMESTAMPTZ) AND ts < epoch(?::TIMESTAMPTZ) "
+            f"{'' if makers else 'AND position = 1 '}"
+            # a trade's last maker has its lowest seq
+            "ORDER BY day, min(seq) OVER (PARTITION BY day, tx), position",
+            [market.row["outcomes"], market.condition, first, last, begin, until],
+        )
+        return [Fill(**row) for row in parquet.records(found)]
+
+    # ---------- naming a market ----------
+
     def _token(self, ref: str) -> str | None:
         """The token of the market `ref` names, or None if it is not deployed yet."""
         try:
@@ -157,9 +206,12 @@ class Lake:
 
     def _asof(self, tokens: Sequence[str | None], at: datetime | str, max_age: timedelta | float | None) -> list[Price]:
         moment = instant(at) if isinstance(at, str) else aware(at)
-        limit = max_age.total_seconds() if isinstance(max_age, timedelta) else max_age
         rows = self.con.execute(
             "SELECT token, price, ts, bucket_s, known_at, age_s, status FROM prices_asof(?, ?, max_age_s := ?)",
-            [list(tokens), moment, limit],
+            [list(tokens), moment, _seconds(max_age)],
         ).fetchall()
         return [Price(token, moment, price, ts, bucket, known, age, status) for token, price, ts, bucket, known, age, status in rows]
+
+
+def _seconds(age: timedelta | float | None) -> float | None:
+    return age.total_seconds() if isinstance(age, timedelta) else age

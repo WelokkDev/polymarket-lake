@@ -111,6 +111,25 @@ def test_after_a_market_stops_trading_its_last_price_is_stale(world: World) -> N
         assert (p.ts, p.age_s, p.status) == (DAY + 12 * 3600 - 60, 6 * 3600, "stale")
 
 
+def test_a_day_held_at_two_resolutions_is_answered_from_the_finer(world: World) -> None:
+    world.pull()
+    first = layout.starts(world.root, "prices_1m")[0]
+    (sidecar,) = layout.start_dir(world.root, "prices_1m", first).glob(f"part=*/{layout.PART}")
+    whole = sidecar.read_bytes()
+    sidecar.write_bytes(whole[:40])
+    world.clock.now += 3 * DAY_S  # its minutes are too old to ask for again: it is taken at 5 minutes
+    world.pull()
+    sidecar.write_bytes(whole)
+    with opened(world) as lake:
+        held = lake.sql("SELECT bucket_s FROM price_coverage WHERE market = '101' AND day = ? ORDER BY 1", [first])
+        assert held.fetchall() == [(60,), (300,)]
+        start = midnight(date.fromisoformat(first))
+        quarters = [at(start + 900 * n) for n in range(1, 96)]  # when a bucket of each has just ended
+        assert {lake.price_asof("will-1-happen", t).bucket_s for t in quarters} == {60}
+        (days,) = lake.sql("SELECT count(DISTINCT day) FROM price_coverage").fetchall()[0]
+        assert {m.slug: m.price_days for m in lake.find()}["will-1-happen"] == days
+
+
 def test_a_day_held_before_the_first_trade_has_no_price(world: World) -> None:
     world.poly.born["101"] = DAY + 6 * 3600
     with opened(world) as lake:
@@ -283,7 +302,7 @@ def test_show_says_what_is_held(lake: Lake) -> None:
     held = lake.show("will-1-happen")
     assert held.market.token == "101"
     assert list(held.market.row) == lake.sql("SELECT * FROM markets_latest").columns
-    assert [run.bucket_s for run in held.coverage] == [1800, 300, 60]
+    assert [run.bucket_s for run in held.coverage] == [43_200, 1800, 300, 60]
     assert held.coverage[-1].last == date.fromisoformat(YESTERDAY)
     assert held.newest is not None and held.newest.known_at == at(DAY + DAY_S)
     assert lake.show("will-3-happen").coverage == []
@@ -321,7 +340,7 @@ def test_reading_a_listing_from_bronze_leaves_nothing_of_silvers_on_the_connecti
     with opened(world) as lake:
         assert lake.sql("SELECT count(*) FROM listed").fetchall() != [(0,)]
         made = "SELECT DISTINCT function_name FROM duckdb_functions() WHERE NOT internal ORDER BY ALL"
-        assert lake.sql(made).fetchall() == [("price_asof",), ("prices_asof",)]
+        assert lake.sql(made).fetchall() == [("price_asof",), ("prices_asof",), ("prices_at",), ("traded_before",), ("usd_of",)]
         assert lake.sql("SELECT table_name FROM duckdb_tables() WHERE NOT internal").fetchall() == [("listed",)]
         assert lake.sql("SELECT view_name FROM duckdb_views() WHERE temporary AND NOT internal").fetchall() == []
 
@@ -370,8 +389,8 @@ def test_json_keeps_its_names(lake: Lake) -> None:
     assert list(show["market"]) == lake.sql("SELECT * FROM markets_latest").columns
     assert list(status["market"]) == ["slug", "question", "market_id", "condition", "token"]
     for payload in (show, status):
-        assert list(payload) == ["market", "coverage", "newest"]
-        assert [list(r) for r in payload["coverage"]] == [run] * 3 and list(payload["newest"]) == point
+        assert list(payload) == ["market", "coverage", "newest", "fills", "unbalanced"]
+        assert [list(r) for r in payload["coverage"]] == [run] * 4 and list(payload["newest"]) == point
     (price,) = commands.prices(lake, ["will-1-happen"], f"{YESTERDAY}T01:00Z", max_age=None).payload["prices"]
     assert list(price) == ["token", "at", "price", "ts", "bucket_s", "known_at", "age_s", "status", "ref"]
     assert commands.show(lake, "will-3-happen").payload["newest"] is None

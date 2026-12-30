@@ -1,17 +1,18 @@
 """pmlake: save Polymarket data as Parquet.
 
-    pull      catalog snapshot, then every price window not held yet; builds and cleans
+    pull      catalog snapshot, then every day of prices and fills not held yet; builds and cleans
     build     move finished landing files into bronze, update the manifest and silver, then clean
     verify    check every bronze and silver file against its recorded hashes, and the manifest
               and silver against bronze
     status    what is held, what is waiting, and when the next day of prices expires; or,
-              given a market, which days of its prices are held
+              given a market, which days of its prices and fills are held
     clean     delete landing files whose bronze copy was verified keep_days ago
     select    which version of a re-pulled window readers use
 
     find      markets whose question, slug or event holds every word given
     show      everything held about one market
     price     a market's price known at an instant; for several markets, a table
+    fills     a market's trades on one UTC day
     sql       a query over the lake's views (see README.md)
 
 A market is named by its slug, a polymarket.com link, or the start of one of its ids. Times name
@@ -50,6 +51,7 @@ from polymarket_lake.store.lock import lock
 from polymarket_lake.times import Clock, to_ms
 
 OK, PROBLEM, REFUSED = 0, 1, 2
+_SHOWN = 5  # trades named that do not add up
 _clock: Clock = time.time
 
 
@@ -72,7 +74,7 @@ def _built(root: Path, built: list[Built]) -> Report:
         out.payload["built"].append(
             {
                 "landing": name, "stored": b.stored, "already_held": b.already_held, "different": b.different,
-                "not_ok": b.not_ok, "incomplete": b.incomplete, "damage": b.damage, "error": b.error,
+                "not_ok": b.not_ok, "unbalanced": b.unbalanced, "incomplete": b.incomplete, "damage": b.damage, "error": b.error,
                 "bronze_bytes": b.bytes,
             }
         )
@@ -84,6 +86,11 @@ def _built(root: Path, built: list[Built]) -> Report:
         for label, ids in (("never finished", b.incomplete), ("failed a check", b.not_ok)):
             if ids:
                 out.lines.append(f"  {len(ids)} {label}, e.g. {ids[0]}")
+        if b.unbalanced:
+            out.lines.append(f"  {len(b.unbalanced):,} trade(s) kept that do not add up, marked balanced = false:")
+            out.lines.extend(f"    {trade}" for trade in b.unbalanced[:_SHOWN])
+            if len(b.unbalanced) > _SHOWN:
+                out.lines.append(f"    and {len(b.unbalanced) - _SHOWN:,} more")
         for uid in b.different:
             out.lines.append(f"  {uid} differs from the version held; stored, readers keep the first (see select)")
         if b.error or b.damage or b.not_ok or b.incomplete:
@@ -148,7 +155,7 @@ def _cmd_pull(cfg: Config, args: argparse.Namespace) -> Report:
     if r.expired:
         out.lines.append(
             f"{len(r.expired)} window(s) not taken: the pull ran long and Polymarket no longer promised them, "
-            f"e.g. {r.expired[0]}; the next pull takes those days from a coarser resolution"
+            f"e.g. {r.expired[0]}; the next pull takes those days' prices from a coarser resolution"
         )
     if r.stopped:
         out.lines.append(f"STOPPED EARLY: {r.stopped}")
@@ -191,6 +198,8 @@ def _cmd_status(cfg: Config, args: argparse.Namespace) -> Report:
             lines.append(f"             {t.not_ok} with no version that passed its checks")
         if t.different:
             lines.append(f"             {t.different} with more than one version (see select)")
+        if t.unbalanced:
+            lines.append(f"             {t.unbalanced:,} trade(s) that do not add up (balanced = false in trades)")
     for t in s.silver:
         span = f"{t.first} to {t.last}" if t.first else "nothing built"
         lines.append(f"  silver/{t.table:10} {t.days:>4,} days, {t.rows:>10,} rows, {span}, {_size(t.bytes)}")
@@ -246,13 +255,18 @@ def _cmd_price(cfg: Config, args: argparse.Namespace) -> Report:
     return _read(cfg, lambda lake: commands.prices(lake, args.markets, args.at, max_age=args.max_age))
 
 
+def _cmd_fills(cfg: Config, args: argparse.Namespace) -> Report:
+    return _read(cfg, lambda lake: commands.fills(lake, args.market, args.day, makers=args.makers, limit=args.limit))
+
+
 def _cmd_sql(cfg: Config, args: argparse.Namespace) -> Report:
     return _read(cfg, lambda lake: commands.sql(lake, args.query))
 
 
 _COMMANDS = {
     "pull": _cmd_pull, "build": _cmd_build, "verify": _cmd_verify, "status": _cmd_status, "clean": _cmd_clean,
-    "select": _cmd_select, "find": _cmd_find, "show": _cmd_show, "price": _cmd_price, "sql": _cmd_sql,
+    "select": _cmd_select, "find": _cmd_find, "show": _cmd_show, "price": _cmd_price,
+    "fills": _cmd_fills, "sql": _cmd_sql,
 }
 
 
@@ -270,7 +284,7 @@ def _parser() -> argparse.ArgumentParser:
     cmd["select"].add_argument("unit")
     cmd["select"].add_argument("--start", **day, required=True)
     cmd["select"].add_argument("--part", type=int, required=True)
-    cmd["status"].add_argument("market", nargs="?", default=None, help="a market: which days of its prices are held")
+    cmd["status"].add_argument("market", nargs="?", default=None, help="a market: which of its days are held")
     cmd["find"].add_argument("words", nargs="*", help="words the question, slug or event must all hold")
     cmd["find"].add_argument("--tag", default=None, help="only markets listed under this tag")
     cmd["find"].add_argument("--open", action="store_true", help="only markets still open")
@@ -282,6 +296,10 @@ def _parser() -> argparse.ArgumentParser:
         "--max-age", type=float, default=None, metavar="SECONDS",
         help="stale when older than this; by default, when not the newest price its series could have",
     )
+    cmd["fills"].add_argument("market")
+    cmd["fills"].add_argument("--day", **day, required=True, help="the UTC day")
+    cmd["fills"].add_argument("--makers", action="store_true", help="also the makers' side of each trade")
+    cmd["fills"].add_argument("--limit", type=int, default=50, help="fills shown, oldest first (default 50)")
     cmd["sql"].add_argument("query", help="the query, or - to read it from standard input")
     return p
 

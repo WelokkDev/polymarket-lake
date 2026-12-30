@@ -22,7 +22,7 @@ from polymarket_lake.store import held, layout, parquet
 from polymarket_lake.store.files import read_json, sha256_text
 from polymarket_lake.times import DAY_S, ONE_DAY, day_of, midnight
 from tests.fake import NOON, event, market
-from tests.world import YESTERDAY, World, flip, used
+from tests.world import YESTERDAY, World, flip, used, watching_fills
 
 TODAY = day_of(NOON).isoformat()
 TOMORROW = midnight(day_of(NOON) + ONE_DAY)
@@ -146,7 +146,7 @@ def test_markets_are_typed_as_sent(world: World) -> None:
     one, two = rows(world.root, "markets", TODAY, "kind = 'open' ORDER BY market_id")
     assert one["closed_time"] == datetime(2030, 3, 19, 20, 1, 40, 279893, tzinfo=UTC)
     assert one["uma_end_date"] == datetime(2030, 3, 19, 20, 1, 40, tzinfo=UTC)
-    assert one["created_at"] == datetime(2029, 1, 1, tzinfo=UTC)
+    assert one["created_at"] == datetime(2029, 12, 10, tzinfo=UTC)
     assert one["outcome_prices"] == [Decimal("0.0625"), Decimal("0.9375")]
     assert (one["best_bid"], one["volume_24h"], one["min_size"]) == (Decimal("0.06"), 5000.123456789012, Decimal(5))
     assert (one["tokens"], one["token"], one["outcomes"]) == (["101", "102"], "101", ["Yes", "No"])
@@ -251,7 +251,7 @@ def test_a_price_silver_would_round_refuses_its_day(world: World) -> None:
     r = pull(world)
     assert "without rounding it: 0.07500000000000001" in failed(r)["prices_1m"][YESTERDAY]
     assert layout.silver_days(world.root, "prices_1m") == []
-    found, problems = checks.prices([window("u", (0, "0.07500000000000001"), (DAY_S, "0.075"))], 0)
+    found, problems = checks.on_day([window("u", (0, "0.07500000000000001"), (DAY_S, "0.075"))], 0)
     assert problems == ["u: price 0.07500000000000001 has more than 10 decimal places"] and found["t"].rows == 0
 
 
@@ -263,12 +263,12 @@ def window(unit: str, *points: tuple[int, str]) -> checks.Window:
 
 def test_a_problem_belongs_to_the_day_it_is_in() -> None:
     twice = window("u", (0, "0.5"), (0, "0.5"), (DAY_S, "0.5"))
-    assert checks.prices([twice], 0)[1] == ["u: a timestamp appears more than once"]
-    assert checks.prices([twice], DAY_S)[1] == []
+    assert checks.on_day([twice], 0)[1] == ["u: a timestamp appears more than once"]
+    assert checks.on_day([twice], DAY_S)[1] == []
     empty, full = window("a"), window("b", (0, "0.5"))
-    assert checks.prices([empty, full], 0) == checks.prices([full, empty], 0) == ({"t": full.days[0]}, [])
-    assert checks.prices([full, twice], DAY_S)[1] == []
-    assert "t: more than one window has points for the day" in checks.prices([full, twice], 0)[1]
+    assert checks.on_day([empty, full], 0) == checks.on_day([full, empty], 0) == ({"t": full.days[0]}, [])
+    assert checks.on_day([full, twice], DAY_S)[1] == []
+    assert "t: more than one window has rows for the day" in checks.on_day([full, twice], 0)[1]
 
 
 def test_silver_that_differs_from_bronze_is_not_stored(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -280,9 +280,9 @@ def test_silver_that_differs_from_bronze_is_not_stored(world: World, monkeypatch
     # the check in Python, not the SQL, is what notices
     monkeypatch.setattr(transform, "text", losing_first_points)
     r = pull(world)
-    assert set(failed(r)) == {"prices_1m", "prices_5m", "prices_30m"}
+    assert set(failed(r)) == {t.name for t in PRICES}
     assert "1439" in failed(r)["prices_1m"][YESTERDAY] and "1440" in failed(r)["prices_1m"][YESTERDAY]
-    assert all(layout.silver_days(world.root, t) == [] for t in ("prices_1m", "prices_5m", "prices_30m"))
+    assert all(layout.silver_days(world.root, t.name) == [] for t in PRICES)
 
 
 def test_markets_that_differ_from_the_listings_are_not_stored(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -428,9 +428,9 @@ def test_a_window_is_parsed_once_and_held_only_while_a_day_needs_it(
     in_python: list[str] = []
     hold, run, windows = transform.hold, transform.run, checks.windows
 
-    def holding(con: duckdb.DuckDBPyConnection) -> None:
+    def holding(con: duckdb.DuckDBPyConnection, kept: str) -> None:
         in_sql.extend(unit for (unit,) in con.execute("SELECT unit FROM pages").fetchall())
-        hold(con)
+        hold(con, kept)
 
     def parsing(pages: Sequence[Page], bucket_s: int) -> dict[str, checks.Window]:
         in_python.extend(page.unit for page in pages)
@@ -484,6 +484,7 @@ def test_selecting_another_version_rebuilds_that_day_alone(world: World) -> None
 
 
 def test_a_changed_transform_rebuilds_the_tables_that_run_it(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.cfg = watching_fills(world.root)
     pull(world)
     world.clock.now = TOMORROW
     silver.build(world.root, clock=world.clock)

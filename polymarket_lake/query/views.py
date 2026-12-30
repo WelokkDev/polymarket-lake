@@ -1,11 +1,14 @@
 """The views and macros a `Lake` answers from, made on its connection when it opens:
 
-    prices_1m, prices_5m, prices_30m, markets   the silver tables, each with a `day` column
-    prices                                      the three price tables in one
-    coverage                                    a row per table, day and market silver covers
-    price_coverage                              the price tables' rows of `coverage`, with bucket_s
-    markets_latest                              a row per market: the newest that was listed
-    prices_asof, price_asof                     macros: the price known at an instant (sql/prices.sql)
+    prices_1m, prices_5m, prices_30m,
+    prices_12h, fills, markets           the silver tables, each with a `day` column
+    prices                               the price tables in one
+    trades                               a row per transaction: its taker's fill (sql/trades.sql)
+    coverage                             a row per table, day and market silver covers
+    price_coverage                       the price tables' rows of `coverage`, with bucket_s
+    markets_latest                       a row per market: the newest that was listed
+    prices_at, prices_asof, price_asof   macros: the price known at an instant (sql/prices.sql)
+    traded_before                        macro: the day's trading before an instant (sql/trades.sql)
 
 Silver builds a catalog day only once it has ended, so `markets_latest` also reads the bronze
 listings of days silver does not hold yet, with silver's own SQL."""
@@ -35,7 +38,8 @@ def create(con: duckdb.DuckDBPyConnection, root: Path) -> list[str]:
     _coverage(con, root)
     skipped = _listed(con, root)
     _markets_latest(con)
-    con.execute(resources.files("polymarket_lake.query").joinpath("sql", "prices.sql").read_text(encoding="utf-8"))
+    for name in ("prices.sql", "trades.sql"):
+        con.execute(resources.files("polymarket_lake.query").joinpath("sql", name).read_text(encoding="utf-8"))
     return skipped
 
 

@@ -24,6 +24,7 @@ class Watch:
     tags: tuple[str, ...]
     prices: bool
     min_volume_24h: float
+    fills: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,10 +108,9 @@ def _watches(value: object, source: Path) -> tuple[Watch, ...]:
     for name, raw in _table(value, f"{source}: [watch]").items():
         where = f"{source}: [watch.{name}]"
         table = _table(raw, where)
-        for later in ("fills", "live"):
-            if later in table:
-                raise ConfigError(f"{where}: {later} is not built yet")
-        _known(table, {"tags", "prices", "min_volume_24h"}, where)
+        if "live" in table:
+            raise ConfigError(f"{where}: live is not built yet")
+        _known(table, {"tags", "prices", "fills", "min_volume_24h"}, where)
         tags = table.get("tags")
         if not is_list(tags) or not tags:
             raise ConfigError(f"{where}: tags must be a non-empty list of tag slugs")
@@ -119,11 +119,16 @@ def _watches(value: object, source: Path) -> tuple[Watch, ...]:
             if not isinstance(t, str) or not _SLUG.match(t):
                 raise ConfigError(f"{where}: {t!r} is not a tag slug")
             slugs.append(t)
-        prices = table.get("prices", True)
-        if not isinstance(prices, bool):
-            raise ConfigError(f"{where}: prices must be true or false")
+        prices, fills = _flag(table, "prices", True, where), _flag(table, "fills", False, where)
         volume = table.get("min_volume_24h", DEFAULT_MIN_VOLUME)
         if not is_number(volume) or not math.isfinite(volume) or volume < 0:
             raise ConfigError(f"{where}: min_volume_24h must be a number, 0 or more")
-        out.append(Watch(name, tuple(slugs), prices, float(volume)))
+        out.append(Watch(name, tuple(slugs), prices, float(volume), fills))
     return tuple(out)
+
+
+def _flag(table: dict[str, object], name: str, default: bool, where: str) -> bool:
+    value = table.get(name, default)
+    if not isinstance(value, bool):
+        raise ConfigError(f"{where}: {name} must be true or false")
+    return value

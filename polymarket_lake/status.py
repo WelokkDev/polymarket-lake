@@ -25,6 +25,7 @@ class StreamStatus:
     bytes: int
     not_ok: int
     different: int
+    unbalanced: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +45,9 @@ def status(root: Path, *, clock: Clock = time.time) -> Status:
     minute = TIERS[0]
     days = layout.starts(root, minute.stream)
     last = date.fromisoformat(days[-1]) if days else None
-    before = utc(plan.promised_until(minute, midnight(last + ONE_DAY)) - plan.MARGIN_S) if last else None
+    before = None
+    if last is not None and minute.retention_days is not None:
+        before = utc(plan.promised_until(minute.retention_days, midnight(last + ONE_DAY)) - plan.MARGIN_S)
     return Status(
         root, [_stream(root, s) for s in STREAMS], verify.status(root, clock=clock), len(files),
         sum(p.stat().st_size for p in files),
@@ -60,5 +63,5 @@ def _stream(root: Path, stream: str) -> StreamStatus:
     )
     return StreamStatus(
         stream, held.units, held.markets, starts[0] if starts else None, starts[-1] if starts else None, size,
-        held.not_ok, held.different,
+        held.not_ok, held.different, held.unbalanced,
     )

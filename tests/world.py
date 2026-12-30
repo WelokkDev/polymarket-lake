@@ -17,6 +17,10 @@ from tests.fake import NOON, Clock, FakePolymarket
 YESTERDAY = (day_of(NOON) - timedelta(days=1)).isoformat()
 
 
+def watching_fills(root: Path, *, prices: bool = True) -> Config:
+    return Config(root, 7, (Watch("g", ("geo",), prices, 1000.0, True),), None)
+
+
 class World:
     def __init__(self, root: Path) -> None:
         self.clock = Clock()

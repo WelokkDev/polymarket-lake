@@ -23,7 +23,7 @@ format in its footer, under `lake.format`.
 
 ## silver
 
-Tables: `prices_1m`, `prices_5m`, `prices_30m` and `markets`.
+Tables: `prices_1m`, `prices_5m`, `prices_30m`, `prices_12h`, `fills` and `markets`.
 
 ```sql
 SELECT token, ts, price
@@ -54,7 +54,7 @@ A day is built once it has ended, and again when its bronze or its SQL changes. 
 the old day stays and `pmlake verify` names it. A value that cannot be read exactly fails its day,
 and gaps are never filled.
 
-### prices_1m, prices_5m, prices_30m
+### prices_1m, prices_5m, prices_30m, prices_12h
 
 One row per price point, ordered by `token`, `ts`.
 
@@ -63,12 +63,53 @@ One row per price point, ordered by `token`, `ts`.
 | `token` | VARCHAR | the first outcome's token |
 | `condition` | VARCHAR | its market |
 | `ts` | BIGINT | start of the bucket, in seconds |
-| `price` | DECIMAL(12, 10) | exactly as sent |
-| `bucket_s` | INTEGER | 60, 300 or 1800 |
+| `price` | DECIMAL(12, 10) | the first price in the bucket, exactly as sent |
+| `bucket_s` | INTEGER | 60, 300, 1800 or 43200 |
 | `available_ms` | BIGINT | end of the bucket: when the price was known |
 | `availability` | VARCHAR | `reconstructed`: `available_ms` is worked out, not observed |
 | `recv_ms` | BIGINT | when it was pulled |
 | `unit` | VARCHAR | the bronze unit it came from |
+
+### fills
+
+One row per side of a trade, ordered by `condition`, `seq`. A trade is one transaction in one market:
+a taker's order, filled by one or more makers.
+
+**Keep only `position = 1`, the taker's row, before adding anything up.** It is as large as its
+makers' rows together, so a sum over all rows counts every trade twice.
+
+```sql
+SELECT condition, sum(size) AS shares, sum(price::DECIMAL(28, 10) * size) AS usd
+FROM read_parquet('<data_path>/silver/fills/day=*/data.parquet', hive_partitioning = true)
+WHERE day = DATE '2026-11-29' AND position = 1
+GROUP BY condition;
+```
+
+Without the cast, DuckDB stops with an overflow error on a trade of more than $922.
+
+| Column | Type | |
+|---|---|---|
+| `condition` | VARCHAR | the market |
+| `token`, `outcome_index` | VARCHAR, INTEGER | the outcome this side traded; 0 is the first, and 999 means Polymarket did not label it, so go by `token` |
+| `seq` | BIGINT | 1, 2, ... within the market's day, oldest first |
+| `ts` | BIGINT | when its block was made, in seconds |
+| `tx` | VARCHAR | the transaction |
+| `position` | INTEGER | 1 for the taker, then its makers |
+| `role` | VARCHAR | `taker` or `maker` |
+| `side` | VARCHAR | `BUY` or `SELL`: what this wallet did |
+| `price` | DECIMAL(12, 10) | of the outcome traded, not always the first; exactly as sent |
+| `size` | DECIMAL(18, 6) | in shares, exactly as sent |
+| `wallet` | VARCHAR | |
+| `balanced` | BOOLEAN | `false` if the trade does not add up (below) |
+| `available_ms`, `availability` | BIGINT, VARCHAR | `ts` in milliseconds; `reconstructed` |
+| `recv_ms` | BIGINT | when it was pulled |
+| `unit` | VARCHAR | the bronze unit it came from |
+
+Fills have no id. Two rows can look the same and both be real, so never remove duplicates.
+
+**A trade with `balanced = false` may be wrong.** Its taker's row is not as large as its makers' rows
+together, so a row is missing or wrong, and there is no telling which. Add `AND balanced` to leave such
+trades out.
 
 ### markets
 
@@ -91,7 +132,8 @@ One row per market per listing page, as Gamma (Polymarket's catalog API) describ
 | `active`, `closed`, `archived`, `accepting_orders`, `restricted`, `neg_risk` | BOOLEAN | |
 | `neg_risk_market_id` | VARCHAR | |
 | `created_at`, `start_date`, `end_date`, `closed_time`, `uma_end_date`, `updated_at` | TIMESTAMPTZ | |
-| `volume`, `volume_24h`, `volume_1w`, `volume_1mo`, `volume_1yr`, `liquidity` | DOUBLE | |
+| `volume`, `volume_24h`, `volume_1w`, `volume_1mo`, `volume_1yr` | DOUBLE | in shares, not dollars |
+| `liquidity` | DOUBLE | |
 | `best_bid`, `best_ask`, `last_trade_price`, `spread`, `tick_size` | DECIMAL(12, 10) | |
 | `outcome_prices` | DECIMAL(12, 10)[] | |
 | `min_size` | DECIMAL(18, 6) | |
@@ -100,28 +142,28 @@ One row per market per listing page, as Gamma (Polymarket's catalog API) describ
 
 ### coverage.parquet
 
-One row per market: `market` (a `token` for prices, a `market_id` for markets), `rows`, `first_s`,
-`last_s` and `sha256`, a fingerprint of its rows.
+One row per market: `market` (a `token` for prices, a `condition` for fills, a `market_id` for
+markets), `rows`, `first_s`, `last_s` and `sha256`, a fingerprint of its rows.
 
-It tells an empty day from a missing one. A token with 0 rows was pulled, and Polymarket had no
-prices for it that day. A token that is not listed was not pulled.
+It tells an empty day from a missing one. A market with 0 rows was pulled, and Polymarket had
+nothing for it that day. A market that is not listed was not pulled.
 
 ## bronze
 
-Streams: `catalog`, `prices_1m`, `prices_5m`, `prices_30m`. `data.parquet` has one row per response
-page:
+Streams: `catalog`, `prices_1m`, `prices_5m`, `prices_30m`, `prices_12h`, `fills`. `data.parquet` has
+one row per response page:
 
 | Column | Type | |
 |---|---|---|
-| `unit` | VARCHAR | what was asked for: one market's prices over one window, or one catalog listing |
+| `unit` | VARCHAR | one market's prices or fills over one window, or one catalog listing |
 | `page` | INTEGER | 0, 1, ... within the unit |
 | `recv_ms` | BIGINT | when the answer arrived |
 | `url`, `query` | VARCHAR | the request |
 | `token`, `condition` | VARCHAR | the market; NULL for the catalog |
 | `start_s`, `end_s` | BIGINT | the window; NULL for the catalog |
-| `payload` | VARCHAR | the response body, exactly as received |
+| `payload` | VARCHAR | the response body, exactly as received, but without each fill's `name`, `pseudonym`, `bio`, `profile_image` and `profile_image_optimized` |
 
-Three things to know before reading it:
+Four things to know before reading it:
 
 - **A plain glob counts some windows twice.** Asking again and getting a different answer adds a
   part beside the first. Join the manifest to get the version that counts:
@@ -136,8 +178,10 @@ Three things to know before reading it:
 - **Drop price points with `resolution_seconds` 0, or you see the future.** Once a market settles,
   Polymarket adds its outcome (0 or 1) to the end of every window, even windows from days before it
   closed. Silver leaves these out.
-- **A day's 5- and 30-minute prices can be in an earlier folder.** A window covers up to 14 days and
-  sits under its first. Use `start_s` and `end_s`, not the folder.
+- **A day can be in an earlier folder.** A window sits under its first day, and can cover 14 days of
+  prices or years of fills. Use `start_s` and `end_s`, not the folder.
+- **Pages of fills reach outside their window.** A page across a window's edge is stored whole, in both
+  windows. Keep only the fills from `start_s` up to `end_s`.
 
 ## manifest
 

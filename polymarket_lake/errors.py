@@ -44,7 +44,7 @@ class Ambiguous(LakeError):
 
 
 class NotCovered(LakeError):
-    """The lake does not hold that market's prices for that day."""
+    """The lake does not hold that market's prices, or its fills, for that time."""
 
 
 class TimeRefused(LakeError, ValueError):

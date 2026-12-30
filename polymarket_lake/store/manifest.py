@@ -55,6 +55,7 @@ class Summary:
     markets: int
     not_ok: int  # windows with none
     different: int  # windows held in more than one version that passed its checks
+    unbalanced: int  # trades that do not add up, in the versions readers use
 
 
 def rows(root: Path, stream: str, start: str) -> list[Row]:
@@ -109,8 +110,11 @@ def summary(root: Path, stream: str) -> Summary:
             "SELECT count(*) FILTER (WHERE used), count(*) FILTER (WHERE NOT used), count(*) FILTER (WHERE answers > 1) "
             "FROM (SELECT bool_or(selected) AS used, count(DISTINCT sha256) FILTER (WHERE ok) AS answers FROM m GROUP BY unit)",
         )
-        (markets,) = parquet.one_row(con, "SELECT count(DISTINCT token) FROM m WHERE selected")
-    return Summary(units, markets, not_ok, different)
+        markets, unbalanced = parquet.one_row(
+            con,
+            "SELECT count(DISTINCT token), coalesce(sum(json_array_length(facts, '$.unbalanced')), 0)::BIGINT FROM m WHERE selected",
+        )
+    return Summary(units, markets, not_ok, different, unbalanced)
 
 
 def issues(root: Path) -> list[str]:

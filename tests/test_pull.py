@@ -13,7 +13,7 @@ from polymarket_lake.store import held, layout, parts
 from polymarket_lake.store.landing import LandingReader
 from polymarket_lake.times import DAY_S, day_of
 from tests.fake import MIDNIGHT, NOON, event, market
-from tests.world import YESTERDAY, World, bronze_payloads, landing_payloads
+from tests.world import YESTERDAY, World, bronze_payloads, landing_payloads, watching_fills
 
 
 def test_a_pull_fills_every_tier_and_bronze_equals_landing(world: World) -> None:
@@ -84,7 +84,7 @@ def test_a_market_that_closed_during_a_long_gap_is_still_finished(world: World) 
     world.poly.closed = [event(9, market(1, closed=True, closedTime=stamp), closedTime=stamp)]
     r = world.pull()
     assert r.markets == 2 and r.failed == []
-    assert {shut - timedelta(days=i) for i in range(8)} <= plan.held(world.root, world.clock.now).days["101"]
+    assert {shut - timedelta(days=i) for i in range(8)} <= plan.held(world.root).days["101"]
     assert world.pull().markets == 1
 
 
@@ -229,5 +229,36 @@ def test_a_window_whose_promise_ran_out_mid_pull_is_not_held(world: World, monke
     assert world.tokens((oldest + timedelta(days=1)).isoformat()) == {"101", "201"}
     again = world.pull()
     assert again.expired == [] and again.failed == []
-    assert oldest in plan.held(world.root, world.clock.now).days["201"]
+    assert oldest in plan.held(world.root).days["201"]
     assert world.tokens(oldest.isoformat()) == {"101"}
+
+
+@pytest.mark.parametrize(
+    ("stream", "still", "after"),
+    [("prices_30m", {"prices_1m": 2, "fills": 2}, {}), ("fills", {"prices_1m": 2}, {"fills": 2})],
+)
+def test_a_damaged_folder_does_not_stop_the_prices_that_expire(
+    world: World, stream: str, still: dict[str, int], after: dict[str, int]
+) -> None:
+    world.cfg = watching_fills(world.root)
+    world.pull()
+    folder = layout.start_dir(world.root, stream, layout.starts(world.root, stream)[0])
+    sidecar = next(folder.rglob(layout.PART))
+    whole = sidecar.read_text(encoding="utf-8")
+    sidecar.write_text(whole[:40], encoding="utf-8")
+    world.clock.now += DAY_S
+    r = world.pull()
+    assert r.wanted == still
+    assert [f.split(" ")[0] for f in r.failed] == [folder.relative_to(world.root).as_posix()]
+    sidecar.write_text(whole, encoding="utf-8")
+    r = world.pull()
+    assert (r.failed, r.wanted) == ([], after)  # and what it held was not taken twice
+
+
+def test_checks_that_cannot_be_read_are_worked_out_again(world: World) -> None:
+    world.pull()
+    checked = next(world.root.glob(f"bronze/prices_30m/*/*/{layout.CHECKS}"))
+    whole = checked.read_bytes()
+    checked.write_bytes(whole[:20])
+    assert world.pull().failed == []
+    assert checked.read_bytes() == whole

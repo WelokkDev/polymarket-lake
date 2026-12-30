@@ -1,4 +1,4 @@
-"""A unit is the smallest thing pulled, stored and selected: one market's prices
+"""A unit is the smallest thing pulled, stored and selected: one market's prices or fills
 over one UTC window, or one catalog listing. It may span several response pages."""
 
 from __future__ import annotations
@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from datetime import date
 
-from polymarket_lake.times import ONE_DAY, days_between, midnight, utc
+from polymarket_lake.times import ONE_DAY, day_of, days_between, midnight, utc
 from polymarket_lake.values import is_object, is_whole
 
 
@@ -15,7 +15,7 @@ from polymarket_lake.values import is_object, is_whole
 class Tier:
     stream: str
     bucket_s: int
-    retention_days: int  # how long Polymarket promises to keep it
+    retention_days: int | None  # how long Polymarket promises to keep it; None: for good
     chunk_days: int
 
 
@@ -24,10 +24,16 @@ TIERS = (
     Tier("prices_1m", 60, 7, 1),
     Tier("prices_5m", 300, 60, 14),
     Tier("prices_30m", 1800, 90, 14),
+    Tier("prices_12h", 43_200, None, 14),
 )
 TIER_BY_STREAM = {t.stream: t for t in TIERS}
+FIRST_PRICES = date(2022, 11, 18)  # Polymarket has none from before
+FILLS = "fills"
+FILLS_RETENTION_DAYS = 3 * 365
+# what a fill says about its wallet's owner: taken out before an answer is written anywhere
+PERSONAL = ("name", "pseudonym", "bio", "profile_image", "profile_image_optimized")
 CATALOG = "catalog"
-STREAMS = (CATALOG, *TIER_BY_STREAM)
+STREAMS = (CATALOG, *TIER_BY_STREAM, FILLS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +52,7 @@ class Unit:
         return self.stream, self.start
 
     def days(self) -> Iterator[date]:
-        """The UTC days a price window covers."""
+        """The UTC days a window covers."""
         assert self.start_s is not None and self.end_s is not None
         return days_between(self.start_s, self.end_s)
 
@@ -83,6 +89,14 @@ def price_unit(tier: Tier, token: str, condition: str, first: date, last: date) 
     start_s, end_s = midnight(first), midnight(last + ONE_DAY)
     return Unit(
         f"{tier.stream}/{token}/{start_s}-{end_s}", tier.stream, first.isoformat(), token, condition, start_s, end_s
+    )
+
+
+def fill_unit(token: str, condition: str, start_s: int, end_s: int) -> Unit:
+    """Both outcomes' fills, though `token` is the first's: with `condition` it names the market, as
+    in a price unit."""
+    return Unit(
+        f"{FILLS}/{condition}/{start_s}-{end_s}", FILLS, day_of(start_s).isoformat(), token, condition, start_s, end_s
     )
 
 

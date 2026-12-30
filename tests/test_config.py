@@ -34,6 +34,7 @@ def test_defaults(tmp_path: Path) -> None:
     assert cfg.root == tmp_path / "home" / ".polymarket-lake"
     assert cfg.tags == ("x", "y")
     assert [w.min_volume_24h for w in cfg.watches] == [1000.0, 0.0]
+    assert [(w.prices, w.fills) for w in cfg.watches] == [(True, False)] * 2
 
 
 def test_a_relative_path_is_taken_from_the_config_folder(tmp_path: Path) -> None:
@@ -69,7 +70,7 @@ def test_a_bad_keep_days_is_refused(tmp_path: Path, text: str) -> None:
         ("[watch.a]\ntags = ['x']\nmin_volume_24h = nan", "min_volume_24h"),
         ("[watch.a]\ntags = ['x']\nmin_volume_24h = true", "min_volume_24h"),
         ("[watch.a]\ntags = ['x']\nprices = 'yes'", "prices"),
-        ("[watch.a]\ntags = ['x']\nfills = true", "fills is not built yet"),
+        ("[watch.a]\ntags = ['x']\nfills = 1", "fills"),
         ("[watch.a]\ntags = ['x']\nlive = 'top'", "live is not built yet"),
         ("watch = 3", "watch"),
         ("not toml", "not valid TOML"),

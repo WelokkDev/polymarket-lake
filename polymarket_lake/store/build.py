@@ -25,6 +25,7 @@ class Built:
     already_held: int = 0
     different: list[str] = field(default_factory=list[str])
     not_ok: list[str] = field(default_factory=list[str])
+    unbalanced: list[str] = field(default_factory=list[str])  # trades kept that do not add up
     incomplete: list[str] = field(default_factory=list[str])
     damage: str | None = None
     error: str | None = None
@@ -59,6 +60,7 @@ def _store(root: Path, seen: Scan, result: Built, clock: Clock) -> None:
             w = parts.write(root, list(batch.values()), result.landing, seen, to_ms(clock()))
             result.parts.append(w.folder)
             result.not_ok.extend(w.not_ok)
+            result.unbalanced.extend(w.unbalanced)
             result.stored += len(batch)
             result.bytes += w.bytes
 
