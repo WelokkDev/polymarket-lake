@@ -4,26 +4,28 @@ settings watch, or once of the markets, tags or days in a command."""
 from __future__ import annotations
 
 import json
+import shutil
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Generator, Iterator
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from itertools import groupby
 
-from polymarket_lake import plan
+from polymarket_lake import estimate, plan
 from polymarket_lake.config import TAG, Config
 from polymarket_lake.errors import PullRefused
+from polymarket_lake.estimate import Estimate, count
 from polymarket_lake.query.refs import of_link
+from polymarket_lake.report import size
 from polymarket_lake.source import catalog, routes, trades
-from polymarket_lake.source.client import Client, RequestFailed, ToldToStop
-from polymarket_lake.source.pace import REQUESTS_PER_SECOND
+from polymarket_lake.source.client import Client, Params, RequestFailed, ToldToStop
 from polymarket_lake.store import followed, layout, manifest
 from polymarket_lake.store.build import Built, build_all
 from polymarket_lake.store.held import UNREADABLE, Stored, selected
 from polymarket_lake.store.landing import LandingWriter
-from polymarket_lake.times import ONE_DAY, Clock, day_of, utc
+from polymarket_lake.times import ONE_DAY, Clock, day_of, midnight, utc
 from polymarket_lake.units import (
     CATALOG,
     FILLS,
@@ -34,13 +36,41 @@ from polymarket_lake.units import (
     Unit,
     catalog_prefix,
     catalog_unit,
+    piece_of,
     price_unit,
 )
-from polymarket_lake.walk import Cutter, Kept, Window
+from polymarket_lake.walk import WINDOW_BYTES, Cutter, Kept, Window
 
-MAX_PAGES = 200
+MAX_PAGES = 200  # of one window
 GIVE_UP_AFTER = 10  # failures in a row
+LISTING_SAMPLE = 20  # pages of a listing after which its length is estimated, or fewer if they fill a piece
 _Listed = dict[str, dict[str, catalog.Market]]  # by tag, then by condition
+_Page = tuple[Params, int, str]  # what was asked, when the answer arrived, and the answer
+
+
+@dataclass(frozen=True, slots=True)
+class _Listing:
+    """A whole listing: one unit, or all the pieces of a long one."""
+
+    pieces: list[Stored]
+
+    @property
+    def unit(self) -> Unit:
+        return self.pieces[0].unit
+
+    @property
+    def recv_ms(self) -> int:
+        return self.pieces[0].recv_ms
+
+    def markets(self) -> tuple[dict[str, catalog.Market], int]:
+        """By condition; and how many were skipped."""
+        found: dict[str, catalog.Market] = {}
+        skipped = 0
+        for piece in self.pieces:  # read one at a time: together they can be too large for memory
+            snap = catalog.parse(piece.payloads())
+            found |= snap.markets
+            skipped += snap.skipped
+        return found, skipped
 
 
 class _GaveUp(Exception):
@@ -64,8 +94,10 @@ class Puller:
     def __init__(
         self, cfg: Config, client: Client, *, once: plan.Once | None = None,
         clock: Clock = time.time, log: Callable[[str], None] = lambda _: None,
+        approve: Callable[[str], None] = lambda _: None,
     ) -> None:
-        """`once`: pull just this, not what the settings watch."""
+        """`once`: pull just this, not what the settings watch. `approve` is told what a big pull takes
+        before it starts, and raises PullRefused if it should not."""
         if once is not None:
             _check(once, clock())
         self._watches = cfg.watches if once is None else once.watches(cfg)
@@ -80,6 +112,7 @@ class Puller:
         self._client = client
         self._clock = clock
         self._log = log
+        self._approve = approve
         self._unlisted: dict[str, str] = {}  # tags and events whose listing did not arrive, and why
         self._unreadable: set[str] = set()  # the days of catalog folders passed over
         self._failures = 0
@@ -94,16 +127,17 @@ class Puller:
         try:
             if self._once is not None and self._once.markets:
                 named = self._named(self._once, fresh_catalog)
-                self._prices(lambda have, now: named, None)
-                if self._once.fills:
-                    self._fills(lambda have, now, served: named)
+                self._download(lambda have, now: named, (lambda have, now, served: named) if self._once.fills else None)
             else:
                 self._catalog(fresh_catalog)
                 self._build()
                 listed = self._snapshots()
-                self._prices(lambda have, now: plan.watched(self._watches, listed, have, now), repull_day)
-                if repull_day is None and any(w.fills for w in self._watches):
-                    self._fills(lambda have, now, served: plan.watched_for_fills(self._watches, listed, have, now, served))
+                fills = repull_day is None and any(w.fills for w in self._watches)
+                self._download(
+                    lambda have, now: plan.watched(self._watches, listed, have, now),
+                    (lambda have, now, served: plan.watched_for_fills(self._watches, listed, have, now, served)) if fills else None,
+                    repull_day,
+                )
         except _GaveUp as e:
             self.result.stopped = str(e)
         self._build()
@@ -129,12 +163,15 @@ class Puller:
         with self._landing(CATALOG) as writer:
             for tag in tags:
                 closed = catalog_unit("closed", tag, now, since=since[tag], asked=asked)
-                self._list(writer, tag, catalog_unit("open", tag, now, asked=asked), routes.open_events(tag))
+                opened = next(self._listings("open", tag), None)
+                if fresh or opened is None or opened.unit.start != today:  # else an earlier pull got no further
+                    self._list(writer, tag, catalog_unit("open", tag, now, asked=asked), routes.open_events(tag))
                 self._list(writer, tag, closed, routes.closed_events(tag, since[tag]))
                 self._log(f"catalog: {tag}, and its markets closed since {since[tag]}")
 
-    def _listings(self, kind: str, tag: str) -> Iterator[Stored]:
-        """Those held, newest first. A folder that cannot be read is passed over and named, as in plan.held."""
+    def _listings(self, kind: str, tag: str) -> Iterator[_Listing]:
+        """Those held whole, newest first. A folder that cannot be read is passed over and named, as in
+        plan.held."""
         prefix = catalog_prefix(kind, tag)
         for start in reversed(layout.starts(self._root, CATALOG)):
             try:
@@ -146,7 +183,12 @@ class Puller:
                         f"bronze/{CATALOG}/start={start} cannot be read (see verify); its listings are left out"
                     )
                 continue
-            yield from sorted((s for uid, s in found.items() if uid.startswith(prefix)), key=lambda s: -s.recv_ms)
+            by_listing: dict[str, list[Stored]] = {}
+            for uid, s in found.items():
+                if uid.startswith(prefix):
+                    by_listing.setdefault(uid.removeprefix(prefix).split("/")[0], []).append(s)
+            whole = [_Listing(pieces) for pieces in map(_in_order, by_listing.values()) if pieces]
+            yield from sorted(whole, key=lambda x: -x.recv_ms)
 
     def _listed_on(self, day: str, tag: str, since: date) -> bool:
         opened = next(self._listings("open", tag), None)
@@ -183,10 +225,10 @@ class Puller:
     def _first(self, tag: str) -> date | None:
         return min((w.first for w in self._watches if w.first is not None and tag in w.tags), default=None)
 
-    def _closed(self, tag: str) -> list[Stored]:
+    def _closed(self, tag: str) -> list[_Listing]:
         """The newest listing of closed markets and, if it does not go back to the first day wanted,
         those before it up to the sync's that does. Empty if no listing does."""
-        first, out = self._first(tag), list[Stored]()
+        first, out = self._first(tag), list[_Listing]()
         for s in self._listings("closed", tag):
             out.append(s)
             if first is None or (_reach(s.unit) <= first and (len(out) == 1 or s.unit.asked is None)):
@@ -214,11 +256,11 @@ class Puller:
         if not closed or opened is None:
             raise self._no_listing(tag)
         found: dict[str, catalog.Market] = {}
-        for stored in (*reversed(closed), opened):  # what is newer replaces what is older
-            snap = catalog.parse(stored.payloads())
-            found |= snap.markets
-            if stored is opened or stored is closed[0]:
-                self.result.skipped_markets += snap.skipped
+        for listing in (*reversed(closed), opened):  # what is newer replaces what is older
+            markets, skipped = listing.markets()
+            found |= markets
+            if listing is opened or listing is closed[0]:
+                self.result.skipped_markets += skipped
         if not found:
             raise PullRefused(f"tag {tag!r} lists no markets; is it a Polymarket tag?")
         return found
@@ -249,10 +291,10 @@ class Puller:
             self._log("catalog: today's snapshot is already held")
         out: dict[str, plan.Ask] = {}
         for ref, slug, condition in wanted:
-            stored = next(self._listings("event", slug), None)
-            if stored is None or stored.unit != units.get(slug, stored.unit):
+            listing = next(self._listings("event", slug), None)
+            if listing is None or (slug in units and not listing.unit.id.startswith(units[slug].id)):
                 raise self._no_listing(slug)
-            markets = catalog.parse(stored.payloads()).markets
+            markets, _ = listing.markets()
             asks = [
                 plan.Ask(m, once.first, once.last, ONCE) for m in markets.values()
                 if (condition is None or m.condition == condition) and m.volume >= (once.min_volume or 0.0)
@@ -265,8 +307,8 @@ class Puller:
 
     def _event_on(self, day: str, slug: str, conditions: set[str]) -> bool:
         """Whether that day's listing of the event is held, with these markets: one can be added later."""
-        stored = next(self._listings("event", slug), None)
-        return stored is not None and stored.unit.start == day and conditions <= catalog.parse(stored.payloads()).markets.keys()
+        listing = next(self._listings("event", slug), None)
+        return listing is not None and listing.unit.start == day and conditions <= listing.markets()[0].keys()
 
     def _find(self, ref: str) -> tuple[str, str | None]:
         """The slug of the event `ref` names, or of its market's event, with that market's condition."""
@@ -288,9 +330,25 @@ class Puller:
             raise PullRefused(f"could not look up {ref!r} on Polymarket: {e}") from e
         raise PullRefused(f"Polymarket has no market or event {ref!r}: give its slug, a polymarket.com link, or a whole id")
 
+    # ---------- how much it is ----------
+
+    def _weigh(self, what: Estimate) -> None:
+        """Stop here if it does not fit on the disk, or if it is big and not approved."""
+        free = shutil.disk_usage(self._root).free
+        if what.bytes > free:
+            short = f"this pull needs about {size(what.bytes)} of disk, and {size(free)} is free"
+            if self._once is not None:
+                raise PullRefused(short)
+            self._log(f"WARNING: {short}; pulling what fits, the prices that expire first")
+        if what.big:
+            self._approve(f"{what} ({size(free)} of disk free)")
+
     # ---------- prices ----------
 
-    def _prices(self, choose: Callable[[plan.Held, float], dict[str, plan.Ask]], repull_day: date | None) -> None:
+    def _download(
+        self, for_prices: Callable[[plan.Held, float], dict[str, plan.Ask]],
+        for_fills: Callable[[plan.Held, float, float], dict[str, plan.Ask]] | None, repull_day: date | None = None,
+    ) -> None:
         now = self._clock()
         have = plan.held(self._root)
         for stream, start in sorted(have.unreadable):
@@ -301,14 +359,19 @@ class Puller:
             self.result.failed.append(
                 "followed.json cannot be read; markets only it names are dropped until they trade enough. Delete it to start a new one"
             )
-        asks = choose(have, now).values()
+        asks = for_prices(have, now).values()
         if repull_day is None:
             units = plan.wanted_units(asks, have, now)
         else:
             units = _again([a for a in asks if repull_day in have.days.get(a.market.token, set())], repull_day, now)
         self._count(asks)
         self.result.wanted = dict(Counter(u.stream for u in units))
-        self._log(f"prices: {_markets(len(asks))}, {_outline(units)}")
+        walks = [] if for_fills is None else plan.wanted_walks(for_fills(have, now, now).values(), have, now)
+        what = estimate.of(units, walks)
+        self._log(f"prices: {count(len(asks), 'market')}, {_detail(units) if units else 'nothing missing'}")
+        if units:
+            self._log(f"to pull: {what}")
+        self._weigh(what)
         if self._once is None and have.noted is not None:
             complete = asks and repull_day is None and not self.result.failed and TIERS[0].stream not in self.result.wanted
             followed.add(
@@ -319,6 +382,8 @@ class Puller:
             batch = [u for u in units if u.stream == tier.stream]
             if batch:
                 self._tier(tier, batch)
+        if for_fills is not None:
+            self._fills(for_fills)
 
     def _count(self, asks: Collection[plan.Ask]) -> None:
         self._markets.update(a.market.condition for a in asks)
@@ -356,7 +421,7 @@ class Puller:
         oldest = min((w.runs[-1][0] for w in walks), default=None)
         back = "" if oldest is None else f", reading back from now to {oldest}"
         self._log(
-            f"fills: {_markets(len(asks))}, {len(walks)} with days to pull{back}; "
+            f"fills: {count(len(asks), 'market')}, {len(walks)} with days to pull{back}; "
             f"Polymarket's feed is complete up to {utc(served):%Y-%m-%d %H:%M}Z"
         )
         if not walks:
@@ -403,9 +468,7 @@ class Puller:
             writer.done(window.unit, len(window.pages))
 
     def _write(self, writer: LandingWriter, url: str, window: Window) -> None:
-        writer.unit(window.unit)
-        for n, kept in enumerate(window.pages):
-            writer.resp(window.unit, n, url, kept.params, kept.recv_ms, kept.page.text)
+        _write(writer, window.unit, url, ((kept.params, kept.recv_ms, kept.page.text) for kept in window.pages))
 
     # ---------- requests ----------
 
@@ -429,17 +492,63 @@ class Puller:
             self.result.landing_bytes[stream] = self.result.landing_bytes.get(stream, 0) + size
 
     def _list(self, writer: LandingWriter, name: str, listing: Unit, request: routes.Request) -> None:
-        """Fetch a listing. `name`: its tag or event."""
-        why = self._fetch(writer, listing, request)
-        if why is not None:
-            self._unlisted[name] = why
+        """Fetch a listing, however long. More than WINDOW_BYTES of it is stored in pieces, so that
+        neither this pull nor what reads the lake has it all in memory. `name`: its tag or event."""
+        kept, held, piece, pages, text = list[_Page](), 0, 1, 0, 0
+        ask, asked = request.params, {tuple(request.params)}
+        times: list[datetime] = []
+        weighed = False
+        try:
+            while True:
+                answer = self._client.get(request.url, ask)
+                kept.append((ask, answer.recv_ms, answer.text))
+                held, text, pages = held + len(answer.text), text + len(answer.text), pages + 1
+                try:
+                    then = request.following(answer.text)
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    then = None  # unreadable: stored as it came, the build's checks mark it
+                if then is None:
+                    break
+                if tuple(then) in asked:
+                    raise RequestFailed(200, "the list goes round in circles")
+                ask = then
+                asked.add(tuple(ask))
+                full = held >= WINDOW_BYTES
+                if listing.since is not None and not weighed:
+                    times += catalog.closing_times(answer.text)
+                    if full or pages == LISTING_SAMPLE:  # before any of it is written
+                        self._weigh_listing(name, date.fromisoformat(listing.since), times, pages, text)
+                        weighed = True
+                if full:
+                    _write(writer, unit := piece_of(listing, piece, last=False), request.url, kept)
+                    writer.done(unit, len(kept))
+                    kept, held, piece = [], 0, piece + 1
+        except RequestFailed as e:
+            unit = listing if piece == 1 else piece_of(listing, piece, last=False)
+            _write(writer, unit, request.url, kept)
+            self._unlisted[name] = e.why
+            self._failed(writer, unit, e)
+            return
+        unit = listing if piece == 1 else piece_of(listing, piece, last=True)
+        _write(writer, unit, request.url, kept)
+        writer.done(unit, len(kept))
+        self._failures = 0
+
+    def _weigh_listing(self, name: str, since: date, times: list[datetime], pages: int, text: int) -> None:
+        """Its first pages say how fast this tag's markets close, and so how long its list is. That is a
+        guess, so it can ask, but not refuse for want of disk."""
+        if not times or max(times) == min(times):
+            return
+        whole = (max(times).timestamp() - midnight(since)) / (max(times) - min(times)).total_seconds()
+        what = Estimate(int(pages * whole), int(text * whole * estimate.LISTING_BYTES))
+        if what.big:
+            free = size(shutil.disk_usage(self._root).free)
+            self._approve(f"the list alone of the {name} markets closed since {since} takes {what} ({free} of disk free)")
 
     def _fetch(
         self, writer: LandingWriter, unit: Unit, request: routes.Request, promised_until: int | None = None
-    ) -> str | None:
-        """Returns why it failed, if a request did.
-
-        `promised_until`: an answer received later is kept in landing but the window is not
+    ) -> None:
+        """`promised_until`: an answer received later is kept in landing but the window is not
         finished. A plan outlives its margin when a pull runs long or the machine sleeps, and an
         empty answer from past the promise would otherwise count as a held day for good."""
         writer.unit(unit)
@@ -450,7 +559,7 @@ class Puller:
                 writer.resp(unit, page, request.url, ask, answer.recv_ms, answer.text)
                 if promised_until is not None and answer.recv_ms > promised_until * 1000:
                     self._expired(writer, unit)
-                    return None
+                    return
                 page += 1
                 try:
                     then = request.following(answer.text)
@@ -463,10 +572,9 @@ class Puller:
                 ask = then
         except RequestFailed as e:
             self._failed(writer, unit, e)
-            return e.why
+            return
         self._failures = 0
         writer.done(unit, page)
-        return None
 
     def _expired(self, writer: LandingWriter, unit: Unit) -> None:
         writer.fail(unit, None, "answered after the promise ran out")
@@ -509,22 +617,29 @@ def _reach(listing: Unit) -> date:
     return date.fromisoformat(listing.start) - timedelta(days=plan.CLOSED_LOOKBACK_DAYS)
 
 
-def _markets(n: int) -> str:
-    return f"{n:,} market{'' if n == 1 else 's'}"
+def _in_order(pieces: list[Stored]) -> list[Stored]:
+    """A listing's pieces, first to last; empty if they are not all there."""
+    pieces = sorted(pieces, key=lambda s: s.unit.piece or 1)
+    if len(pieces) == 1 and pieces[0].unit.piece is None:
+        return pieces
+    whole = [s.unit.piece for s in pieces] == list(range(1, len(pieces) + 1)) and pieces[-1].unit.pieces == len(pieces)
+    return pieces if whole else []
 
 
-def _outline(units: list[Unit]) -> str:
-    """How many requests, how long they take if that is long, and which days come in what detail."""
-    if not units:
-        return "nothing missing"
+def _write(writer: LandingWriter, unit: Unit, url: str, pages: Iterable[_Page]) -> None:
+    writer.unit(unit)
+    for n, (params, recv_ms, text) in enumerate(pages):
+        writer.resp(unit, n, url, params, recv_ms, text)
+
+
+def _detail(units: list[Unit]) -> str:
+    """Which days come in what detail."""
     parts: list[str] = []
     for stream, found in groupby(units, key=lambda u: u.stream):
         batch = list(found)
         first, end = min(u.start for u in batch), max(u.end_s or 0 for u in batch)
         parts.append(f"{stream.removeprefix('prices_')} prices for {first} to {day_of(end) - ONE_DAY}")
-    minutes = len(units) / REQUESTS_PER_SECOND / 60
-    long = f" ({minutes:,.0f} min or more)" if minutes >= 1 else ""
-    return f"{len(units):,} request{'' if len(units) == 1 else 's'}{long}: {', '.join(parts)}"
+    return ", ".join(parts)
 
 
 def _again(asks: list[plan.Ask], day: date, now: float) -> list[Unit]:

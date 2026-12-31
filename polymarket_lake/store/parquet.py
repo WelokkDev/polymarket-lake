@@ -41,9 +41,9 @@ def read(file: Path) -> str:
     return f"read_parquet({lit(file)}, hive_partitioning = false)"
 
 
-def differing(con: duckdb.DuckDBPyConnection, table: str, file: Path) -> int:
-    """Rows in `table` or in the file but not in both, counting repeats."""
-    here, there = f"SELECT * FROM {table}", f"SELECT * FROM {read(file)}"
+def differing(con: duckdb.DuckDBPyConnection, table: str, file: Path, where: str = "true") -> int:
+    """Rows in `table` or in the file but not in both, counting repeats, of those `where` picks."""
+    here, there = f"SELECT * FROM {table} WHERE {where}", f"SELECT * FROM {read(file)} WHERE {where}"
     (off,) = one_row(con, f"SELECT count(*) FROM (({here} EXCEPT ALL {there}) UNION ALL ({there} EXCEPT ALL {here}))")
     return off
 

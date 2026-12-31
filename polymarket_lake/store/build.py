@@ -8,11 +8,12 @@ from dataclasses import dataclass, field
 from itertools import groupby
 from pathlib import Path
 
-from polymarket_lake.store import layout, parts
-from polymarket_lake.store.files import write_json
+from polymarket_lake.store import checks, layout, parts
+from polymarket_lake.store.files import disk_full, write_json
 from polymarket_lake.store.held import versions
 from polymarket_lake.store.landing import Fetched, LandingReader, Scan, fetched, scan
 from polymarket_lake.times import Clock, to_ms
+from polymarket_lake.units import CATALOG
 
 PART_BYTES = 96 << 20
 
@@ -39,6 +40,8 @@ def build_all(root: Path, *, clock: Clock = time.time) -> list[Built]:
         try:
             out.append(build(root, path, clock=clock))
         except Exception as e:  # one bad file must not block the others
+            if disk_full(e):
+                raise
             out.append(Built(path, error=f"{type(e).__name__}: {e}"))
     return out
 
@@ -64,7 +67,10 @@ def _store(root: Path, seen: Scan, result: Built, clock: Clock) -> None:
             result.stored += len(batch)
             result.bytes += w.bytes
 
-    units = fetched(LandingReader(result.landing), result.incomplete)
+    partial, failed = _partial(result.landing)
+    result.incomplete.extend(sorted(partial))
+    result.not_ok.extend(failed)
+    units = (f for f in fetched(LandingReader(result.landing), result.incomplete) if f.unit.id not in partial)
     for place, group in groupby(units, key=lambda f: f.unit.place):
         held = versions(root, *place)
         batch: dict[str, Fetched] = {}
@@ -84,6 +90,26 @@ def _store(root: Path, seen: Scan, result: Built, clock: Clock) -> None:
             batch[uid] = f
             size += f.bytes
         flush()
+
+
+def _partial(landing: Path) -> tuple[set[str], list[str]]:
+    """The pieces of listings of which one did not arrive or failed its checks: bronze would show the
+    others as a whole listing. And which failed."""
+    pieces: dict[str, set[str]] = {}  # those that arrived, by listing
+    whole: set[str] = set()
+    failed: dict[str, str] = {}  # by listing
+    if landing.parent.parent.name == CATALOG:
+        for f in fetched(LandingReader(landing), []):
+            if f.unit.piece is None:
+                continue
+            listing = f.unit.id.rsplit("/", 1)[0]
+            pieces.setdefault(listing, set()).add(f.unit.id)
+            if f.unit.pieces is not None:
+                whole.add(listing)
+            if checks.check(f.unit, [p.payload for p in f.pages])[0]:
+                failed[listing] = f.unit.id
+    partial = pieces.keys() - (whole - failed.keys())
+    return {uid for listing in partial for uid in pieces[listing]}, list(failed.values())
 
 
 def _ledger(root: Path, seen: Scan, b: Built, verified_ms: int | None) -> dict[str, object]:

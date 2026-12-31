@@ -44,6 +44,15 @@ def parse_time(value: object) -> datetime | None:
     return datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}").replace(tzinfo=UTC) if m else None
 
 
+def closing_times(payload: str) -> list[datetime]:
+    """When the events on a page closed. Empty if it cannot be read."""
+    try:
+        events = cast(list[dict[str, object]], json.loads(payload)["events"])
+        return [t for e in events if (t := parse_time(e.get("closedTime"))) is not None]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
 def parse(payloads: Iterable[str]) -> Snapshot:
     out = Snapshot({}, 0)
     for payload in payloads:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -11,7 +12,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
+import duckdb
+
 from polymarket_lake.store import layout
+
+
+def disk_full(e: Exception) -> bool:
+    if isinstance(e, OSError):
+        return e.errno in (errno.ENOSPC, errno.EDQUOT)
+    return isinstance(e, duckdb.IOException) and "No space left" in str(e)
 
 
 def sha256_text(text: str) -> str:

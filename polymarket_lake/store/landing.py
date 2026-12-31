@@ -3,7 +3,7 @@
     {"k":"start"}  {"k":"unit"}  {"k":"resp", "p": <body as received>}
     {"k":"done"}   {"k":"fail"}  {"k":"end"}
 
-A unit counts only once its "done" line is there."""
+A unit counts only once its "done" line is there, and a piece of a listing only with all the others."""
 
 from __future__ import annotations
 
@@ -98,10 +98,14 @@ class LandingReader:
 
     def __iter__(self) -> Iterator[dict[str, object]]:
         self.damage = None
-        tail = b""
+        tail: list[bytes] = []  # a line can be many chunks long: joined once, when it ends
         for chunk in self._inflate():
-            parts = (tail + chunk).split(b"\n")
-            tail = parts.pop()
+            first, *parts = chunk.split(b"\n")
+            tail.append(first)
+            if not parts:
+                continue
+            parts.insert(0, b"".join(tail))
+            tail = [parts.pop()]
             for part in parts:
                 try:
                     obj: object = json.loads(part)
@@ -111,7 +115,7 @@ class LandingReader:
                     self.damage = "a line is not a JSON object"
                     return
                 yield obj
-        if tail and self.damage is None:
+        if any(tail) and self.damage is None:
             self.damage = "the last line is cut off"
 
     def _inflate(self) -> Iterator[bytes]:

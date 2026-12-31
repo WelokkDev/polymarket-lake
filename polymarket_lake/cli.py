@@ -42,27 +42,20 @@ from polymarket_lake.plan import Once
 from polymarket_lake.pull import Puller
 from polymarket_lake.query import commands
 from polymarket_lake.query.lake import Lake
-from polymarket_lake.report import Report
+from polymarket_lake.report import Report, size
 from polymarket_lake.silver import build as silver
 from polymarket_lake.silver.verify import verify as verify_silver
 from polymarket_lake.source.client import Client
 from polymarket_lake.status import status
 from polymarket_lake.store import clean, held, manifest, parts
 from polymarket_lake.store.build import Built, build_all
+from polymarket_lake.store.files import disk_full
 from polymarket_lake.store.lock import lock
 from polymarket_lake.times import Clock, to_ms
 
 OK, PROBLEM, REFUSED = 0, 1, 2
 _SHOWN = 5  # trades named that do not add up
 _clock: Clock = time.time
-
-
-def _size(n: float) -> str:
-    for unit in ("B", "KB", "MB"):
-        if n < 1024:
-            return f"{n:,.0f} {unit}" if unit == "B" else f"{n:,.1f} {unit}"
-        n /= 1024
-    return f"{n:,.2f} GB"
 
 
 def _say(text: str) -> None:
@@ -80,7 +73,7 @@ def _built(root: Path, built: list[Built]) -> Report:
                 "bronze_bytes": b.bytes,
             }
         )
-        out.lines.append(f"{name}: {b.stored} stored, {b.already_held} already held, {_size(b.bytes)} bronze")
+        out.lines.append(f"{name}: {b.stored} stored, {b.already_held} already held, {size(b.bytes)} bronze")
         if b.error:
             out.lines.append(f"  NOT BUILT: {b.error}")
         if b.damage:
@@ -106,7 +99,7 @@ def _silvered(cfg: Config) -> Report:
     for r in results:
         if r.built or r.removed:
             out.lines.append(
-                f"silver/{r.table}: {len(r.built)} day(s) built, {r.rows:,} rows, {_size(r.bytes)}"
+                f"silver/{r.table}: {len(r.built)} day(s) built, {r.rows:,} rows, {size(r.bytes)}"
                 + (f"; {len(r.removed)} removed, bronze holds nothing for them" if r.removed else "")
             )
         for day, why in r.failed.items():
@@ -118,7 +111,7 @@ def _cleaned(cfg: Config, *, dry_run: bool = False) -> Report:
     verdicts = clean.clean(cfg.root, cfg.keep_days, to_ms(_clock()), dry_run=dry_run)
     gone = [v for v in verdicts if v.delete]
     verb = "would delete" if dry_run else "deleted"
-    lines = [f"landing: {verb} {len(gone)} file(s), {_size(sum(v.size for v in gone))}; kept {len(verdicts) - len(gone)}"]
+    lines = [f"landing: {verb} {len(gone)} file(s), {size(sum(v.size for v in gone))}; kept {len(verdicts) - len(gone)}"]
     if dry_run:
         for v in verdicts:
             lines.append(f"  {'delete' if v.delete else 'keep  '} {v.path.relative_to(cfg.root).as_posix()}: {v.why}")
@@ -137,12 +130,28 @@ def _once(args: argparse.Namespace) -> Once | None:
     return None
 
 
+def _approve(what: str, *, once: bool) -> None:
+    """Ask before a big pull. With nobody to ask, the settings' own goes on: days it does not take in
+    time are lost. Any other is refused."""
+    if sys.stdin.isatty() and sys.stderr.isatty():
+        print(f"This is a big pull: {what}.\nGo ahead? [y/N] ", end="", file=sys.stderr, flush=True)
+        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            raise PullRefused("not pulled")
+    elif once:
+        raise PullRefused(f"this is a big pull: {what}. Add --yes to go ahead")
+
+
 def _cmd_pull(cfg: Config, args: argparse.Namespace) -> Report:
     once = _once(args)
+
+    def approve(what: str) -> None:
+        if not args.yes:
+            _approve(what, once=once is not None)
+
     client = Client(log=_say)
     try:
         with lock(cfg.root):
-            puller = Puller(cfg, client, once=once, clock=_clock, log=_say)
+            puller = Puller(cfg, client, once=once, clock=_clock, log=_say, approve=approve)
             r = puller.run(fresh_catalog=args.fresh_catalog, repull_day=args.repull_day)
             layer = _silvered(cfg)
             tidy = _cleaned(cfg)
@@ -157,8 +166,8 @@ def _cmd_pull(cfg: Config, args: argparse.Namespace) -> Report:
         "cleaned": tidy.payload["landing"], **layer.payload,
     }
     out.lines.append(
-        f"{r.markets:,} market{'' if r.markets == 1 else 's'}; {s.requests:,} requests ({s.retries} retried), {_size(s.wire_bytes)} received, "
-        f"{_size(sum(r.landing_bytes.values()))} landing, {_size(sum(b.bytes for b in r.built))} bronze, {r.seconds:,.0f} s"
+        f"{r.markets:,} market{'' if r.markets == 1 else 's'}; {s.requests:,} requests ({s.retries} retried), {size(s.wire_bytes)} received, "
+        f"{size(sum(r.landing_bytes.values()))} landing, {size(sum(b.bytes for b in r.built))} bronze, {r.seconds:,.0f} s"
     )
     out.lines.extend(layer.lines)
     out.lines.extend(tidy.lines)
@@ -205,7 +214,7 @@ def _cmd_status(cfg: Config, args: argparse.Namespace) -> Report:
     for t in s.streams:
         span = f"{t.first} to {t.last}" if t.first else "nothing held"
         market = f", {t.markets:,} markets" if t.markets else ""
-        lines.append(f"  {t.stream:10} {t.units:>7,} windows{market}, {span}, {_size(t.bytes)}")
+        lines.append(f"  {t.stream:10} {t.units:>7,} windows{market}, {span}, {size(t.bytes)}")
         if t.not_ok:
             lines.append(f"             {t.not_ok} with no version that passed its checks")
         if t.different:
@@ -214,10 +223,10 @@ def _cmd_status(cfg: Config, args: argparse.Namespace) -> Report:
             lines.append(f"             {t.unbalanced:,} trade(s) that do not add up (balanced = false in trades)")
     for t in s.silver:
         span = f"{t.first} to {t.last}" if t.first else "nothing built"
-        lines.append(f"  silver/{t.table:10} {t.days:>4,} days, {t.rows:>10,} rows, {span}, {_size(t.bytes)}")
+        lines.append(f"  silver/{t.table:10} {t.days:>4,} days, {t.rows:>10,} rows, {span}, {size(t.bytes)}")
         if t.behind:
             lines.append(f"             {t.behind} day(s) behind bronze; run build")
-    lines.append(f"  landing    {s.landing_files:>7,} files, {_size(s.landing_bytes)}, {s.waiting} not in bronze yet")
+    lines.append(f"  landing    {s.landing_files:>7,} files, {size(s.landing_bytes)}, {s.waiting} not in bronze yet")
     if s.pull_before is not None:
         lines.append(
             f"1-minute prices are held through {s.last_minute_day}; run pull before "
@@ -298,6 +307,7 @@ def _parser() -> argparse.ArgumentParser:
     cmd["pull"].add_argument(
         "--min-volume", type=float, default=None, metavar="SHARES", help="leave out markets that traded less than this in all",
     )
+    cmd["pull"].add_argument("--yes", action="store_true", help="do not ask before a big pull")
     cmd["pull"].add_argument("--fresh-catalog", action="store_true", help="take another snapshot even if today's is held")
     cmd["pull"].add_argument("--repull-day", **day, default=None, help="ask again for a UTC day already held")
     cmd["clean"].add_argument("--dry-run", action="store_true", help="say what would be deleted, and why")
@@ -328,7 +338,12 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         report = _COMMANDS[args.cmd](config.load(args.config), args)
-    except (LakeError, duckdb.Error) as e:
+    except (LakeError, duckdb.Error, OSError) as e:
+        if disk_full(e):
+            print("STOPPED: the disk is full. What was saved is kept: free some space, then run the same command again", file=sys.stderr)
+            return PROBLEM
+        if isinstance(e, OSError):
+            raise
         print(f"REFUSED: {e}", file=sys.stderr)
         return REFUSED
     except KeyboardInterrupt:

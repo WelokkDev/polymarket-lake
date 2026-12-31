@@ -4,7 +4,7 @@ over one UTC window, or one catalog listing. It may span several response pages.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 
 from polymarket_lake.times import ONE_DAY, day_of, days_between, midnight, utc
@@ -50,6 +50,10 @@ class Unit:
     end_s: int | None = None
     asked: str | None = None  # FROM_A_DAY or ONCE: holding it is no reason to follow the market
     since: str | None = None  # of a listing of closed markets: the UTC day it goes back to
+    # of a listing too long to hold in memory: which part of it this is, from 1; and, on the last, how many
+    # there are, without which the listing broke off
+    piece: int | None = None
+    pieces: int | None = None
 
     @property
     def place(self) -> tuple[str, str]:
@@ -91,7 +95,7 @@ def unit_from_json(raw: object) -> Unit:
     if stream not in STREAMS:
         raise ValueError(f"unknown stream {stream!r}")
     window = whole("start_s"), whole("end_s")
-    return Unit(uid, stream, start, text("token"), text("condition"), *window, text("asked"), since)
+    return Unit(uid, stream, start, text("token"), text("condition"), *window, text("asked"), since, whole("piece"), whole("pieces"))
 
 
 def price_unit(
@@ -125,3 +129,7 @@ def catalog_unit(kind: str, tag: str, at_s: float, *, since: date | None = None,
         f"{catalog_prefix(kind, tag)}{at:%Y%m%dT%H%M%SZ}", CATALOG, at.date().isoformat(), asked=asked,
         since=None if since is None else since.isoformat(),
     )
+
+
+def piece_of(listing: Unit, n: int, *, last: bool) -> Unit:
+    return replace(listing, id=f"{listing.id}/{n}", piece=n, pieces=n if last else None)

@@ -94,7 +94,7 @@ def read(con: duckdb.DuckDBPyConnection, root: Path, table: Table, inputs: Seque
         "CREATE OR REPLACE TEMP TABLE wanted AS SELECT unnest(?::VARCHAR[]) AS file, unnest(?::VARCHAR[]) AS unit",
         [found, [i.unit for i in inputs]],
     )
-    con.execute("DELETE FROM pages")
+    con.execute(f"CREATE OR REPLACE TEMP TABLE pages ({parquet.declare(parts.COLUMNS)})")
     con.execute(
         f"INSERT INTO pages SELECT {_BRONZE} "
         "FROM read_parquet(?, hive_partitioning = false, filename = true) d "

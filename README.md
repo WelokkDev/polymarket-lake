@@ -34,7 +34,8 @@ missing. Older days come at 5 minutes (up to 60 days back), 30 minutes (90) or 1
 Trades are off until you set `fills = true` in the settings. The first pull then goes back up to 3 years,
 which can take hours. You can stop it: the next one goes on from there.
 
-All pulls on your computer share one speed, so you don't have to think about rate limits.
+All pulls on your computer share one speed, so you don't have to think about rate limits. A big pull says
+what it will take and asks first; in a script, add `--yes`.
 
 ### Getting just one thing
 
@@ -154,7 +155,7 @@ Don't run `ruff format`: it would rewrite most files. Follow the style of the fi
 | `store/` | The lake on disk, as in [FORMAT.md](FORMAT.md). Never makes a request. |
 | `silver/` | The typed tables: their SQL, building them, checking them. |
 | `query/` | Reading the lake: `connect()`, its views, and the commands that read. |
-| `plan.py`, `pull.py`, `walk.py`, `status.py` | What to ask for, asking for it, cutting the trade feed into days, what is held. |
+| `plan.py`, `estimate.py`, `pull.py`, `walk.py`, `status.py` | What to ask for, how much that is, asking for it, cutting the trade feed into days, what is held. |
 | `cli.py`, `report.py`, `config.py` | `pmlake` and its settings. |
 | `errors.py`, `units.py`, `times.py`, `values.py`, `filelock.py`, `version.py` | Shared by all of them. |
 

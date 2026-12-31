@@ -321,6 +321,15 @@ def test_a_watch_from_a_day_holds_every_market_alive_since_and_goes_on(world: Wo
     assert world.pull().wanted == {"prices_1m": 1}
 
 
+def test_a_new_listing_of_an_event_that_cannot_be_read_is_not_replaced_by_an_older_one(world: World) -> None:
+    one = Once(markets=("event-1",))
+    world.pull(once=one)
+    world.clock.now += 3600
+    world.poly.open[0].pop("id")
+    with pytest.raises(PullRefused, match="no list of the markets of 'event-1': what Polymarket sent cannot be read"):
+        world.pull(once=one, fresh_catalog=True)
+
+
 def test_the_closed_markets_since_that_day_are_listed_in_full_only_once(world: World) -> None:
     since(world, ago(30))
     world.poly.closed = [closed(3, ago(20))]
@@ -443,9 +452,10 @@ def test_a_pull_of_days_needs_no_settings_and_says_first_what_it_will_do(
     assert run(world, monkeypatch, *args) == cli.OK
     said = capsys.readouterr()
     assert (
-        f"prices: 2 markets, 6 requests: 1m prices for {ago(6)} to {ago(5)}, "
+        f"prices: 2 markets, 1m prices for {ago(6)} to {ago(5)}, "
         f"5m prices for {ago(9)} to {ago(7)}"
     ) in said.err
+    assert "to pull: 6 requests, about 46.9 KB of disk" in said.err
     assert "2 markets; 8 requests" in said.out
     assert days(world) == {"101": span(9, 5), "201": span(9, 5)}
 

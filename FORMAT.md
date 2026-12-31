@@ -156,7 +156,7 @@ one row per response page:
 
 | Column | Type | |
 |---|---|---|
-| `unit` | VARCHAR | one market's prices or fills over one window, or one catalog listing |
+| `unit` | VARCHAR | one market's prices or fills over one window, or one catalog listing; a long listing is several units, ending in `/1`, `/2`, ..., stored only if all of them arrived and can be read |
 | `page` | INTEGER | 0, 1, ... within the unit |
 | `recv_ms` | BIGINT | when the answer arrived |
 | `url`, `query` | VARCHAR | the request |

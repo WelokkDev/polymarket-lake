@@ -35,6 +35,8 @@ class SilverError(Exception):
 class DayBuilder(ABC):
     """Builds the days of one table in `todo`, in order, on one connection."""
 
+    _slices = 1  # how many groups of markets a day is compared and fingerprinted in, to bound memory
+
     def __init__(
         self, con: duckdb.DuckDBPyConnection, root: Path, table: Table, version: str, todo: Mapping[str, Sequence[Input]]
     ) -> None:
@@ -52,8 +54,7 @@ class DayBuilder(ABC):
         final = layout.silver_day_dir(self._root, self._table.name, day)
         with staged_folder(self._root, final, replace=True) as tmp:
             data, coverage = tmp / layout.DATA, tmp / layout.COVERAGE
-            self._load(day, inputs)
-            transform.run(self._con, self._table, day, inputs)
+            self._make(day, inputs)
             self._write("out", day, data)
             stats, problems = self._check(day, inputs, data, self._stats(day, data))
             self._refuse(day, problems)
@@ -73,8 +74,8 @@ class DayBuilder(ABC):
         return rows, size
 
     @abstractmethod
-    def _load(self, day: str, inputs: Sequence[Input]) -> None:
-        """Have the bronze the day is made from ready for the transform and for `_check`."""
+    def _make(self, day: str, inputs: Sequence[Input]) -> None:
+        """Leave the day's rows in table `out`, in file order."""
 
     @abstractmethod
     def _check(
@@ -100,18 +101,25 @@ class DayBuilder(ABC):
             "lake.format": FORMAT, "lake.table": self._table.name, "lake.day": day, "lake.transform": self._version,
         }
         parquet.copy_out(self._con, f"SELECT * FROM {name}", file, meta)
-        if parquet.differing(self._con, name, file):
+        market = self._table.market if name == "out" else "market"
+        if any(parquet.differing(self._con, name, file, where) for where in self._sliced(market)):
             self._refuse(day, [f"{file.name}: what was read back differs from what was written"])
+
+    def _sliced(self, market: str) -> list[str]:
+        """SQL conditions that each pick a group of markets, and together every row."""
+        return [f"coalesce(hash({market}) % {self._slices}, 0) = {n}" for n in range(self._slices)]
 
     def _stats(self, day: str, file: Path) -> dict[str, Stats]:
         """Each market's rows in the file as written."""
         t = self._table
         span = f"min(s.{t.time}), max(s.{t.time})" if t.time else "NULL, NULL"
         order = ", ".join(f"s.{c}" for c in t.order)
-        found = self._con.execute(
-            f"SELECT s.{t.market}, count(*), {span}, sha256(string_agg({t.line}, chr(10) ORDER BY {order}, {t.line})) "
-            f"FROM {parquet.read(file)} s GROUP BY 1"
-        ).fetchall()
+        found = [
+            row for where in self._sliced(f"s.{t.market}") for row in self._con.execute(
+                f"SELECT s.{t.market}, count(*), {span}, sha256(string_agg({t.line}, chr(10) ORDER BY {order}, {t.line})) "
+                f"FROM {parquet.read(file)} s WHERE {where} GROUP BY 1"
+            ).fetchall()
+        ]
         if any(market is None for market, *_ in found):
             self._refuse(day, ["rows that name no market"])
         return {market: Stats(int(rows), first, last, str(digest)) for market, rows, first, last, digest in found}
@@ -151,11 +159,12 @@ class WindowDays(DayBuilder):
         finally:
             self._release([unit for unit in self._windows if self._last[unit] == day])
 
-    def _load(self, day: str, inputs: Sequence[Input]) -> None:
+    def _make(self, day: str, inputs: Sequence[Input]) -> None:
         for new in batched([i for i in inputs if i.unit not in self._windows], self._at_once):
             found = self._parse(self._read(day, new))
             transform.hold(self._con, self._kept)
             self._windows |= found
+        transform.run(self._con, self._table, day, inputs)
 
     def _release(self, units: list[str]) -> None:
         if units:
@@ -199,28 +208,45 @@ class FillDays(WindowDays):
 
 
 class MarketDays(DayBuilder):
-    """Each listing belongs to one day, so nothing is held from one day to the next."""
+    """Each listing belongs to one day, so nothing is held from one day to the next. Its bronze is read
+    twice, a few units at a time, as a day's listings can be too large for memory."""
 
-    _pages: list[Page]
+    _at_once = 1  # units, each about as large as walk.WINDOW_BYTES
 
-    def _load(self, day: str, inputs: Sequence[Input]) -> None:
-        self._pages = self._read(day, inputs)
+    def _make(self, day: str, inputs: Sequence[Input]) -> None:
+        self._con.execute("CREATE OR REPLACE TEMP TABLE listed AS SELECT * FROM silver WHERE false")
+        for some in batched(inputs, self._at_once):
+            self._read(day, some)
+            self._con.execute("INSERT INTO listed SELECT * FROM silver")
+        order = ", ".join(self._table.order)
+        self._con.execute(f"CREATE OR REPLACE TEMP TABLE out AS SELECT * FROM listed ORDER BY {order}")
+        self._con.execute("DROP TABLE listed")
+        self._slices = 1 + len(inputs) // 8
 
     def _check(
         self, day: str, inputs: Sequence[Input], file: Path, found: dict[str, Stats]
     ) -> tuple[dict[str, Stats], list[str]]:
-        sent, problems = checks.markets(self._pages)
-        problems.extend(checks.differing(self._markets(file), sent))
+        problems: list[str] = []
+        for some in batched(inputs, self._at_once):
+            sent, wrong = checks.markets(self._read(day, some))
+            problems += wrong + checks.differing(self._markets(file, [i.unit for i in some]), sent)
+        extra = self._con.execute(
+            f"SELECT DISTINCT listing FROM {parquet.read(file)} WHERE listing NOT IN (SELECT unnest(?::VARCHAR[]))",
+            [[i.unit for i in inputs]],
+        ).fetchall()
+        problems.extend(f"{listing}: rows from a listing the day is not made from" for (listing,) in extra)
         return found, problems
 
-    def _markets(self, file: Path) -> dict[MarketKey, list[Values]]:
-        """The markets in the file as written, in the form checks.py works them out in."""
+    def _markets(self, file: Path, units: list[str]) -> dict[MarketKey, list[Values]]:
+        """These listings' markets in the file as written, in the form checks.py works them out in."""
         fields = ", ".join(
             f"strftime({c}, '{checks.STAMP}')" if c in checks.MARKET_TIMES else c for c in checks.MARKET_FIELDS
         )
         out: dict[MarketKey, list[Values]] = {}
         for listing, page, event, market, *values in self._con.execute(
-            f"SELECT listing, page, event_id, market_id, {fields} FROM {parquet.read(file)}"
+            f"SELECT listing, page, event_id, market_id, {fields} FROM {parquet.read(file)} "
+            "WHERE listing IN (SELECT unnest(?::VARCHAR[]))",
+            [units],
         ).fetchall():
             row = tuple(tuple(v) if is_list(v) else v for v in values)
             out.setdefault((listing, int(page), event, market), []).append(row)
